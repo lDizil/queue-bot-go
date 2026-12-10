@@ -85,7 +85,9 @@ func TestOpeningManualCancellationUsesSourceAndSeparatePermission(t *testing.T) 
 				t.Fatal("denial/cancellation sent additional chat messages")
 			}
 
-			processTelegramUpdates(t, h, telegram, chatEditorMessage(h.developerID, source.chatID, source.thread, "/one_shot_queue Следующая"))
+			nextCommand := chatEditorMessage(h.developerID, source.chatID, source.thread, "/one_shot_queue Следующая")
+			nextCommand.Message.ID++
+			processTelegramUpdates(t, h, telegram, nextCommand)
 			rows, err = h.db.GetStartupSchedules(t.Context())
 			if err != nil || len(rows) != 1 || rows[0].ID == current.ID {
 				t.Fatalf("cancelled topic could not create another queue: %+v err=%v", rows, err)

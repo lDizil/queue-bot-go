@@ -22,6 +22,7 @@ type Schedule struct {
 	ActiveThreadID    *int
 	ActiveCapacity    int
 	ActiveColumns     int
+	ActiveParallel    bool
 }
 
 type QueueEntry struct {

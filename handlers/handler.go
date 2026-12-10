@@ -57,6 +57,9 @@ type SchedulerManager interface {
 	ScheduleNext(schedule db.Schedule)
 	RemoveSchedule(scheduleID int)
 	RunInstant(ctx context.Context, chatID int64, threadID int, title string) (db.Schedule, error)
+	RunInstantOnce(ctx context.Context, chatID int64, threadID int, title, requestID string) (db.Schedule, error)
+	RunParallelInstant(ctx context.Context, chatID int64, threadID int, title, requestID string) (db.Schedule, error)
+	ReplaceInstant(ctx context.Context, ref db.QueueRunReference, actorID int64, requestID, title string) (db.Schedule, error)
 	Reconfigure() error
 }
 
@@ -108,7 +111,9 @@ type userState struct {
 	moderationBlocks        bool
 	moderationBlockIDs      []int
 	moderationBlocksPage    int
+	moderationFinishPending bool
 	roleTargetID            int64
+	queueChoice             *queueChoiceState
 }
 
 func NewBotHandler(ctx context.Context, database *db.DBRepository, cfg *settings.Manager, developerID int64, permissions AccessControl) *BotHandler {

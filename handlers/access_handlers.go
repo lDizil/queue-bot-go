@@ -37,6 +37,20 @@ func (h *BotHandler) allowed(ctx context.Context, userID int64, permission acces
 	return allowed
 }
 
+func (h *BotHandler) canManageQueue(ctx context.Context, userID int64) bool {
+	return h.allowed(ctx, userID, access.RemoveParticipants) || h.allowed(ctx, userID, access.CloseQueue)
+}
+
+func (h *BotHandler) requireQueueManagement(next bot.HandlerFunc) bot.HandlerFunc {
+	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
+		if !h.canManageQueue(ctx, updateUserID(update)) {
+			h.deny(ctx, b, update, true)
+			return
+		}
+		next(ctx, b, update)
+	}
+}
+
 func (h *BotHandler) canEdit(ctx context.Context, userID int64) bool {
 	for _, permission := range []access.Permission{access.EditSchedule, access.ManageChats, access.ChangeWeek} {
 		if h.allowed(ctx, userID, permission) {
@@ -79,12 +93,12 @@ func (h *BotHandler) deny(ctx context.Context, b *bot.Bot, update *models.Update
 	if query := update.CallbackQuery; query != nil {
 		data := menuCallbackData(query.Data)
 		if data == "ManageQueue" || strings.HasPrefix(data, "ManageQueue:") || data == "CancelOpening" {
-			denial := "У вас нет доступа к управлению участниками"
+			denial := "У вас нет доступа к управлению очередью"
 			if data == "CancelOpening" {
 				denial = "У вас нет доступа к отмене открытия очереди"
 			}
 			if _, err := b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{CallbackQueryID: query.ID, Text: denial, ShowAlert: true}); err != nil {
-				log.Print("Не удалось показать уведомление о доступе к управлению участниками")
+				log.Print("Не удалось показать уведомление о доступе к управлению очередью")
 			}
 			return
 		}
@@ -156,6 +170,7 @@ var permissionLabels = map[access.Permission]string{
 	access.ChangeWeek:          "Смена текущего типа недели",
 	access.MarkOthers:          "Отметки сдачи других участников",
 	access.RemoveParticipants:  "Исключение участников",
+	access.CloseQueue:          "Досрочное завершение очередей",
 }
 
 func (h *BotHandler) rolesMenu(ctx context.Context) (string, *models.InlineKeyboardMarkup, error) {

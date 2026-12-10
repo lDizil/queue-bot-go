@@ -12,10 +12,11 @@ const (
 	ChangeWeek          Permission = "change_week"
 	MarkOthers          Permission = "mark_others"
 	RemoveParticipants  Permission = "remove_participants"
+	CloseQueue          Permission = "close_queue"
 )
 
 func AllPermissions() []Permission {
-	return []Permission{ViewChatID, CreateOneShot, CancelQueueOpening, ManageQueueMessages, EditSchedule, ManageChats, ChangeWeek, MarkOthers, RemoveParticipants}
+	return []Permission{ViewChatID, CreateOneShot, CancelQueueOpening, ManageQueueMessages, EditSchedule, ManageChats, ChangeWeek, MarkOthers, RemoveParticipants, CloseQueue}
 }
 
 func LegacyBootstrapPermissions() []Permission {
@@ -24,7 +25,7 @@ func LegacyBootstrapPermissions() []Permission {
 
 func validPermission(permission Permission) bool {
 	switch permission {
-	case ViewChatID, CreateOneShot, CancelQueueOpening, ManageQueueMessages, EditSchedule, ManageChats, ChangeWeek, MarkOthers, RemoveParticipants:
+	case ViewChatID, CreateOneShot, CancelQueueOpening, ManageQueueMessages, EditSchedule, ManageChats, ChangeWeek, MarkOthers, RemoveParticipants, CloseQueue:
 		return true
 	default:
 		return false

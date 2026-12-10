@@ -23,7 +23,7 @@ var (
 	ErrNotJoined             = errors.New("вы не стоите в этой очереди")
 	ErrAlreadyJoined         = errors.New("вы уже заняли место в очереди")
 	ErrOccupied              = errors.New("место уже занято")
-	ErrForbidden             = errors.New("недостаточно прав для действия с другим участником")
+	ErrForbidden             = errors.New("недостаточно прав для выполнения действия")
 	ErrChanged               = errors.New("участник уже сменил место; используйте обновлённые кнопки")
 	ErrFull                  = errors.New("все места в очереди заняты")
 	ErrPosition              = errors.New("место вне диапазона очереди")
@@ -35,6 +35,13 @@ var (
 
 type Store interface {
 	GetStartupSchedules(context.Context) ([]db.Schedule, error)
+	ListActiveSchedulesByTopic(context.Context, int64, int) ([]db.Schedule, error)
+	ReplaceQueueRun(context.Context, db.QueueRunReference, string, db.Schedule) (db.Schedule, error)
+	CloseSelectedQueueRun(context.Context, db.QueueRunReference, string) error
+	ListFinalSnapshotSchedules(context.Context) ([]int, error)
+	ListFinalSnapshots(context.Context, int) ([]db.FinalSnapshot, error)
+	MarkFinalSnapshotApplied(context.Context, db.QueueRunReference) error
+	BindFinalSnapshotMessage(context.Context, db.QueueRunReference, int) error
 	RemoveQueueEntry(context.Context, int, time.Time, int, time.Duration) error
 	ListQueueBlocks(context.Context, int, time.Time) ([]db.QueueBlock, error)
 	UnblockQueueEntry(context.Context, int, time.Time, int) error
@@ -99,22 +106,23 @@ type Reference struct {
 }
 
 type queueState struct {
-	mu            sync.Mutex
-	render        chan struct{}
-	pending       bool
-	inflight      bool
-	dirty         bool
-	readyAt       time.Time
-	closing       bool
-	deleting      bool
-	publish       bool
-	chatID        int64
-	uncertain     bool
-	seen          map[string]time.Time
-	publication   *publication
-	cancellation  *Snapshot
-	cleanup       map[int]messageCleanup
-	openingCursor int64
+	mu                sync.Mutex
+	render            chan struct{}
+	pending           bool
+	inflight          bool
+	dirty             bool
+	readyAt           time.Time
+	closing           bool
+	deleting          bool
+	publish           bool
+	chatID            int64
+	uncertain         bool
+	seen              map[string]time.Time
+	publication       *publication
+	cancellation      *Snapshot
+	cleanup           map[int]messageCleanup
+	openingCursor     int64
+	finalPublications map[RunReference]int
 }
 
 type publication struct {
@@ -168,7 +176,7 @@ func (s *Service) state(id int) *queueState {
 	defer s.mu.Unlock()
 	state := s.states[id]
 	if state == nil {
-		state = &queueState{render: make(chan struct{}, 1), seen: make(map[string]time.Time), cleanup: make(map[int]messageCleanup)}
+		state = &queueState{render: make(chan struct{}, 1), seen: make(map[string]time.Time), cleanup: make(map[int]messageCleanup), finalPublications: make(map[RunReference]int)}
 		s.states[id] = state
 	}
 	return state
@@ -230,6 +238,9 @@ func (s *Service) Refresh(ctx context.Context, id int) (result error) {
 }
 
 func (s *Service) refresh(ctx context.Context, id int, state *queueState) error {
+	if err := s.applyFinalSnapshots(ctx, id); err != nil {
+		return err
+	}
 	state.mu.Lock()
 	if state.closing {
 		state.mu.Unlock()

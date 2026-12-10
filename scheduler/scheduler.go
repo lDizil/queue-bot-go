@@ -16,6 +16,7 @@ import (
 )
 
 type QueueController interface {
+	ReplaceRun(context.Context, db.QueueRunReference, int64, string, db.Schedule) (db.Schedule, error)
 	PrepareScheduled(context.Context, int, time.Time, time.Time) error
 	CancelPending(context.Context, int, time.Time, time.Time) error
 	LegacyMessageDate(context.Context, int) (time.Time, error)
@@ -30,6 +31,8 @@ type ScheduleStore interface {
 	SyncQueueState(context.Context, int) (db.Schedule, error)
 	IsQueueRunCancelled(context.Context, int, time.Time) (bool, error)
 	AddTemporarySchedule(context.Context, db.Schedule) (int, error)
+	StartOneShot(context.Context, string, db.Schedule, bool) (db.Schedule, error)
+	ResolveRunOperation(context.Context, int64, string) (db.Schedule, error)
 	SetLegacyQueueRunBounds(context.Context, int, time.Time, time.Time, int, int) (db.Schedule, error)
 	SetNotified5min(context.Context, int) error
 	SetNotified1min(context.Context, int) error
@@ -215,15 +218,7 @@ func (s *Scheduler) reconfigurePending(id int) (db.Schedule, error) {
 func (s *Scheduler) RunInstant(ctx context.Context, chatID int64, threadID int, title string) (db.Schedule, error) {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
-	values := s.cfg.Values()
-	opensAt := s.clock.Now().Add(values.OneShotDelay).Truncate(time.Microsecond)
-	closesAt := opensAt.Add(values.OneShotDuration).Truncate(time.Microsecond)
-	schedule := db.Schedule{
-		ChatID: chatID, ThreadID: threadID, Title: title, IsTemporary: true,
-		StartTime: opensAt.In(utils.Moscow()), EndTime: closesAt.In(utils.Moscow()),
-		ActiveOpensAt: &opensAt, ActiveClosesAt: &closesAt, ActiveThreadID: &threadID,
-		ActiveCapacity: values.TotalSlotsInQueue, ActiveColumns: values.AmountOfButtonsInRow,
-	}
+	schedule := s.oneShot(chatID, threadID, title)
 	id, err := s.db.AddTemporarySchedule(ctx, schedule)
 	if err != nil {
 		return db.Schedule{}, err
@@ -231,6 +226,71 @@ func (s *Scheduler) RunInstant(ctx context.Context, chatID int64, threadID int, 
 	schedule.ID = id
 	s.scheduleNext(schedule)
 	return schedule, nil
+}
+
+func (s *Scheduler) RunInstantOnce(ctx context.Context, chatID int64, threadID int, title, requestID string) (db.Schedule, error) {
+	return s.runInstantOnce(ctx, chatID, threadID, title, requestID, false)
+}
+
+func (s *Scheduler) RunParallelInstant(ctx context.Context, chatID int64, threadID int, title, requestID string) (db.Schedule, error) {
+	return s.runInstantOnce(ctx, chatID, threadID, title, requestID, true)
+}
+
+func (s *Scheduler) runInstantOnce(ctx context.Context, chatID int64, threadID int, title, requestID string, parallel bool) (db.Schedule, error) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	schedule, err := s.db.StartOneShot(ctx, requestID, s.oneShot(chatID, threadID, title), parallel)
+	if err != nil {
+		go s.reconcileRunOperation(chatID, requestID)
+		return db.Schedule{}, err
+	}
+	s.scheduleNext(schedule)
+	return schedule, nil
+}
+
+func (s *Scheduler) ReplaceInstant(ctx context.Context, ref db.QueueRunReference, actorID int64, requestID, title string) (db.Schedule, error) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	schedule, err := s.controller.ReplaceRun(ctx, ref, actorID, requestID, s.oneShot(ref.ChatID, 0, title))
+	if err != nil {
+		go s.reconcileRunOperation(ref.ChatID, requestID)
+		return db.Schedule{}, err
+	}
+	s.scheduleNext(schedule)
+	return schedule, nil
+}
+
+func (s *Scheduler) reconcileRunOperation(chatID int64, requestID string) {
+	for failures := 0; s.ctx.Err() == nil; failures++ {
+		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		schedule, err := s.db.ResolveRunOperation(ctx, chatID, requestID)
+		cancel()
+		if errors.Is(err, pgx.ErrNoRows) {
+			return
+		}
+		if err == nil {
+			if schedule.ID != 0 {
+				s.ScheduleNext(schedule)
+			}
+			return
+		}
+		log.Printf("[sched] resolve queue operation: %v", err)
+		if !s.wait(s.ctx, retryDelay(failures+1, err)) {
+			return
+		}
+	}
+}
+
+func (s *Scheduler) oneShot(chatID int64, threadID int, title string) db.Schedule {
+	values := s.cfg.Values()
+	opensAt := s.clock.Now().Add(values.OneShotDelay).Truncate(time.Microsecond)
+	closesAt := opensAt.Add(values.OneShotDuration).Truncate(time.Microsecond)
+	return db.Schedule{
+		ChatID: chatID, ThreadID: threadID, Title: title, IsTemporary: true,
+		StartTime: opensAt.In(utils.Moscow()), EndTime: closesAt.In(utils.Moscow()),
+		ActiveOpensAt: &opensAt, ActiveClosesAt: &closesAt, ActiveThreadID: &threadID,
+		ActiveCapacity: values.TotalSlotsInQueue, ActiveColumns: values.AmountOfButtonsInRow,
+	}
 }
 
 func (s *Scheduler) run(ctx context.Context, scheduleID int, worker *scheduleWorker) {
@@ -416,7 +476,7 @@ func warnConflictingRuns(schedules []db.Schedule) {
 	}
 	runs := make(map[topic][]int)
 	for _, schedule := range schedules {
-		if schedule.ActiveOpensAt == nil && schedule.QueueMesID == nil {
+		if schedule.ActiveParallel || (schedule.ActiveOpensAt == nil && schedule.QueueMesID == nil) {
 			continue
 		}
 		threadID := schedule.ThreadID

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -55,7 +56,7 @@ func TestChatMigrationAndBootstrapPreserveLegacyRunsAndParticipants(t *testing.T
 	participants := make(map[int][]QueueEntry)
 	for _, id := range ids {
 		var err error
-		before[id], err = repo.GetScheduleEntry(ctx, id)
+		before[id], err = historicalSchedule(ctx, repo, id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -67,7 +68,7 @@ func TestChatMigrationAndBootstrapPreserveLegacyRunsAndParticipants(t *testing.T
 	assertRunsPreserved := func() {
 		t.Helper()
 		for _, id := range ids {
-			after, err := repo.GetScheduleEntry(ctx, id)
+			after, err := historicalSchedule(ctx, repo, id)
 			if err != nil || !reflect.DeepEqual(after, before[id]) {
 				t.Fatalf("chat metadata changed an existing run: before=%+v after=%+v err=%v", before[id], after, err)
 			}
@@ -144,7 +145,7 @@ func TestLegacyEnvironmentDefaultWinsOverOneKnownSchedule(t *testing.T) {
 	if selected, err := service.Default(ctx); err != nil || selected.ID != -2002 {
 		t.Fatalf("the sole known schedule overrode the old private-command destination: %+v err=%v", selected, err)
 	}
-	if row, err := repo.GetScheduleEntry(ctx, id); err != nil || row.ChatID != -1001 {
+	if row, err := historicalSchedule(ctx, repo, id); err != nil || row.ChatID != -1001 {
 		t.Fatalf("bootstrap moved an existing schedule: %+v err=%v", row, err)
 	}
 }
@@ -208,7 +209,7 @@ func TestChatMigrationPreservesPositiveLegacyDestination(t *testing.T) {
 	if selected, err := service.Default(ctx); err != nil || selected.ID != 123 || selected.Name != "Legacy private" {
 		t.Fatalf("positive legacy destination disappeared: %+v err=%v", selected, err)
 	}
-	if row, err := repo.GetScheduleEntry(ctx, id); err != nil || row.ChatID != 123 {
+	if row, err := historicalSchedule(ctx, repo, id); err != nil || row.ChatID != 123 {
 		t.Fatalf("metadata migration changed the old private destination: %+v err=%v", row, err)
 	}
 }
@@ -338,4 +339,9 @@ func newChatTestRepository(t *testing.T, version int) (*DBRepository, *migrate.M
 	}
 	t.Cleanup(pool.Close)
 	return NewDBRepo(pool), migration
+}
+
+func historicalSchedule(ctx context.Context, repo *DBRepository, id int) (Schedule, error) {
+	columns := strings.TrimSuffix(scheduleColumns, ", active_parallel") + ", false"
+	return scanSchedule(repo.pool.QueryRow(ctx, "SELECT "+columns+" FROM schedules WHERE id=$1", id))
 }

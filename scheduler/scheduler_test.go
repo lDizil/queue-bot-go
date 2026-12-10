@@ -88,6 +88,15 @@ func (m *mockScheduleStore) AddTemporarySchedule(ctx context.Context, row db.Sch
 	m.rows[row.ID] = row
 	return row.ID, nil
 }
+func (m *mockScheduleStore) StartOneShot(ctx context.Context, _ string, row db.Schedule, parallel bool) (db.Schedule, error) {
+	row.ActiveParallel = parallel
+	id, err := m.AddTemporarySchedule(ctx, row)
+	row.ID = id
+	return row, err
+}
+func (m *mockScheduleStore) ResolveRunOperation(context.Context, int64, string) (db.Schedule, error) {
+	return db.Schedule{}, pgx.ErrNoRows
+}
 func (m *mockScheduleStore) SetLegacyQueueRunBounds(_ context.Context, id int, opensAt, closesAt time.Time, capacity, columns int) (db.Schedule, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -128,6 +137,10 @@ type mockController struct {
 	cancelPendingCalls                                  int
 	cancelPendingErr                                    error
 	now                                                 func() time.Time
+}
+
+func (m *mockController) ReplaceRun(context.Context, db.QueueRunReference, int64, string, db.Schedule) (db.Schedule, error) {
+	return db.Schedule{}, errors.New("replacement is not configured in this test")
 }
 
 func (m *mockController) PrepareScheduled(ctx context.Context, id int, opensAt, closesAt time.Time) error {
@@ -352,6 +365,10 @@ func (c fixedClock) Now() time.Time                       { return c.now }
 func (c fixedClock) After(time.Duration) <-chan time.Time { return make(chan time.Time) }
 
 type blockingController struct{ blocked, independent chan struct{} }
+
+func (*blockingController) ReplaceRun(context.Context, db.QueueRunReference, int64, string, db.Schedule) (db.Schedule, error) {
+	return db.Schedule{}, errors.New("replacement is not configured in this test")
+}
 
 func (*blockingController) CancelPending(context.Context, int, time.Time, time.Time) error {
 	return nil

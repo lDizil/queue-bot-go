@@ -237,6 +237,7 @@ func (s *Service) openingWorker() {
 	for {
 		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 		notices, err := s.nextOpeningNotices(ctx, 0, cursor)
+		finalIDs, finalErr := s.store.ListFinalSnapshotSchedules(ctx)
 		if len(notices) > 0 {
 			cursor = notices[len(notices)-1].ID
 		} else if err == nil {
@@ -246,24 +247,28 @@ func (s *Service) openingWorker() {
 		if err != nil && s.ctx.Err() == nil {
 			log.Printf("[queue] list opening cleanup: %v", err)
 		}
-		if err == nil {
-			ids := make(map[int]bool)
-			for _, notice := range notices {
-				if s.openingNoticeReady(notice) {
-					ids[notice.ScheduleID] = true
-				}
+		ids := make(map[int]bool)
+		if finalErr != nil && s.ctx.Err() == nil {
+			log.Printf("[queue] list final snapshots: %v", finalErr)
+		}
+		for _, id := range finalIDs {
+			ids[id] = true
+		}
+		for _, notice := range notices {
+			if s.openingNoticeReady(notice) {
+				ids[notice.ScheduleID] = true
 			}
-			s.openingMu.Lock()
-			for _, write := range s.openingWrites {
-				ids[write.scheduleID] = true
-			}
-			s.openingMu.Unlock()
-			for id := range ids {
-				state := s.state(id)
-				state.mu.Lock()
-				s.scheduleUpdate(state, id, 0)
-				state.mu.Unlock()
-			}
+		}
+		s.openingMu.Lock()
+		for _, write := range s.openingWrites {
+			ids[write.scheduleID] = true
+		}
+		s.openingMu.Unlock()
+		for id := range ids {
+			state := s.state(id)
+			state.mu.Lock()
+			s.scheduleUpdate(state, id, 0)
+			state.mu.Unlock()
 		}
 		select {
 		case <-s.ctx.Done():

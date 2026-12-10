@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +21,7 @@ import (
 
 func (h *BotHandler) ManageQueue(ctx context.Context, b *bot.Bot, update *models.Update) {
 	userID := updateUserID(update)
-	if userID == 0 || h.queues == nil {
+	if userID == 0 || h.queues == nil || !h.canManageQueue(ctx, userID) {
 		return
 	}
 	mode := userState{moderationBlockDuration: h.settings.Values().ModerationBlockDuration}
@@ -76,7 +77,7 @@ func (h *BotHandler) ManageQueue(ctx context.Context, b *bot.Bot, update *models
 			return
 		}
 		snapshots = []queue.Snapshot{snapshot}
-		text, markup = h.moderationParticipants(ctx, snapshot, mode)
+		text, markup = h.moderationParticipants(ctx, snapshot, mode, userID)
 	} else {
 		var err error
 		h.enrichModerationChats(ctx)
@@ -130,7 +131,7 @@ func (h *BotHandler) moderationList(ctx context.Context, snapshots []queue.Snaps
 	const (
 		pageLimit = 5
 		textLimit = 3500
-		prefix    = "Управление участниками. Выберите открытую очередь."
+		prefix    = "Управление очередью. Выберите открытую очередь."
 	)
 	var (
 		blocks  []string
@@ -249,18 +250,19 @@ func (h *BotHandler) SelectModerationQueue(ctx context.Context, b *bot.Bot, upda
 	}
 	session.moderationRun, session.moderationSelected = selected, true
 	session.moderationBlocks = false
+	session.moderationFinishPending = false
 	session.moderationBlockIDs = nil
 	session.enteredAt = time.Now()
 	h.stateMu.Lock()
 	h.userState[query.From.ID] = session
 	h.stateMu.Unlock()
-	text, markup := h.moderationParticipants(ctx, snapshot, session)
+	text, markup := h.moderationParticipants(ctx, snapshot, session, query.From.ID)
 	_ = h.editMenu(ctx, b, query.From.ID, text, markup)
 	h.answer(ctx, b, query, "")
 }
 
 func (h *BotHandler) moderationSession(ctx context.Context, update *models.Update) (userState, bool) {
-	if update == nil || update.CallbackQuery == nil || !h.menuCallbackMatches(ctx, update) {
+	if update == nil || update.CallbackQuery == nil || !h.canManageQueue(ctx, update.CallbackQuery.From.ID) || !h.menuCallbackMatches(ctx, update) {
 		return userState{}, false
 	}
 	h.stateMu.RLock()
@@ -269,53 +271,60 @@ func (h *BotHandler) moderationSession(ctx context.Context, update *models.Updat
 	return session, session.menu == "moderation"
 }
 
-func (h *BotHandler) moderationParticipants(ctx context.Context, snapshot queue.Snapshot, session userState) (string, *models.InlineKeyboardMarkup) {
-	blockFor := moderationRemovalDuration(session)
-	text := h.moderationHeader(ctx, snapshot.Schedule) + "\n\nНажмите на участника, чтобы убрать его из очереди."
-	if blockFor == 0 {
-		text += " Повторная запись разрешена."
-	} else {
-		text += " Повторная запись будет заблокирована на " + moderationDuration(blockFor) + "."
+func (h *BotHandler) moderationParticipants(ctx context.Context, snapshot queue.Snapshot, session userState, actorID int64) (string, *models.InlineKeyboardMarkup) {
+	text := h.moderationHeader(ctx, snapshot.Schedule)
+	var keyboard [][]models.InlineKeyboardButton
+	if h.allowed(ctx, actorID, access.RemoveParticipants) {
+		blockFor := moderationRemovalDuration(session)
+		text += "\n\nНажмите на участника, чтобы убрать его из очереди."
+		if blockFor == 0 {
+			text += " Повторная запись разрешена."
+		} else {
+			text += " Повторная запись будет заблокирована на " + moderationDuration(blockFor) + "."
+		}
+		columns := snapshot.Schedule.ActiveColumns
+		if columns < 1 {
+			columns = 3
+		}
+		columns = min(columns, 3)
+		var row []models.InlineKeyboardButton
+		for _, entry := range snapshot.Entries {
+			name := strings.Join(strings.Fields(entry.DisplayName), " ")
+			if entry.Username != "" {
+				name = "@" + entry.Username
+			}
+			if name == "" {
+				name = fmt.Sprintf("Участник %d", entry.UserID)
+			}
+			mark := ""
+			if entry.Completed {
+				mark = " ✅"
+			}
+			row = append(row, models.InlineKeyboardButton{Text: fmt.Sprintf("%d. %s%s", entry.Position, queueLabel(name, 30), mark), CallbackData: fmt.Sprintf("ModerationRemove:%d:%d", entry.ID, blockFor)})
+			if len(row) == columns {
+				keyboard = append(keyboard, row)
+				row = nil
+			}
+		}
+		if len(row) > 0 {
+			keyboard = append(keyboard, row)
+		}
+		target := session.moderationBlockDuration
+		label := "Удаление: без блокировки"
+		if session.moderationBlockEnabled {
+			target = 0
+			label = "Удаление: с блокировкой на " + moderationDuration(session.moderationBlockDuration)
+		}
+		keyboard = append(keyboard, []models.InlineKeyboardButton{{Text: label, CallbackData: fmt.Sprintf("ModerationMode:%d", target)}})
+		keyboard = append(keyboard, []models.InlineKeyboardButton{{Text: "Заблокированные пользователи", CallbackData: "ModerationBlocks"}})
 	}
 	if len(snapshot.Entries) == 0 {
 		text += "\n\nОчередь пуста."
 	}
-	columns := snapshot.Schedule.ActiveColumns
-	if columns < 1 {
-		columns = 3
+	if h.allowed(ctx, actorID, access.CloseQueue) {
+		ref := queue.RunReference{ScheduleID: snapshot.Schedule.ID, ChatID: snapshot.Schedule.ChatID, OpensAt: *snapshot.Schedule.ActiveOpensAt}
+		keyboard = append(keyboard, []models.InlineKeyboardButton{{Text: "Завершить очередь", CallbackData: "ModerationFinish:" + moderationRunToken(ref)}})
 	}
-	columns = min(columns, 3)
-	var keyboard [][]models.InlineKeyboardButton
-	var row []models.InlineKeyboardButton
-	for _, entry := range snapshot.Entries {
-		name := strings.Join(strings.Fields(entry.DisplayName), " ")
-		if entry.Username != "" {
-			name = "@" + entry.Username
-		}
-		if name == "" {
-			name = fmt.Sprintf("Участник %d", entry.UserID)
-		}
-		mark := ""
-		if entry.Completed {
-			mark = " ✅"
-		}
-		row = append(row, models.InlineKeyboardButton{Text: fmt.Sprintf("%d. %s%s", entry.Position, queueLabel(name, 30), mark), CallbackData: fmt.Sprintf("ModerationRemove:%d:%d", entry.ID, blockFor)})
-		if len(row) == columns {
-			keyboard = append(keyboard, row)
-			row = nil
-		}
-	}
-	if len(row) > 0 {
-		keyboard = append(keyboard, row)
-	}
-	target := session.moderationBlockDuration
-	label := "Удаление: без блокировки"
-	if session.moderationBlockEnabled {
-		target = 0
-		label = "Удаление: с блокировкой на " + moderationDuration(session.moderationBlockDuration)
-	}
-	keyboard = append(keyboard, []models.InlineKeyboardButton{{Text: label, CallbackData: fmt.Sprintf("ModerationMode:%d", target)}})
-	keyboard = append(keyboard, []models.InlineKeyboardButton{{Text: "Временные блокировки", CallbackData: "ModerationBlocks"}})
 	keyboard = append(keyboard, moderationNavigation()...)
 	return text, &models.InlineKeyboardMarkup{InlineKeyboard: keyboard}
 }
@@ -339,11 +348,11 @@ func moderationNavigation() [][]models.InlineKeyboardButton {
 
 func (h *BotHandler) RemoveParticipant(ctx context.Context, b *bot.Bot, update *models.Update) {
 	session, ok := h.moderationSession(ctx, update)
-	if !ok || !session.moderationSelected {
+	if !ok || !session.moderationSelected || !h.allowed(ctx, updateUserID(update), access.RemoveParticipants) {
 		return
 	}
 	query := update.CallbackQuery
-	if session.moderationBlocks {
+	if session.moderationBlocks || session.moderationFinishPending {
 		return
 	}
 	parts := strings.Split(query.Data, ":")
@@ -366,6 +375,74 @@ func (h *BotHandler) RemoveParticipant(ctx context.Context, b *bot.Bot, update *
 	h.userState[query.From.ID] = session
 	h.stateMu.Unlock()
 	h.answer(ctx, b, query, "Участник убран из очереди")
+}
+
+func (h *BotHandler) FinishModerationQueue(ctx context.Context, b *bot.Bot, update *models.Update) {
+	session, ok := h.moderationSession(ctx, update)
+	if !ok || !session.moderationSelected || !h.allowed(ctx, updateUserID(update), access.CloseQueue) {
+		return
+	}
+	query := update.CallbackQuery
+	if query.Data != "ModerationFinish:"+moderationRunToken(session.moderationRun) {
+		h.answer(ctx, b, query, "Кнопка устарела. Выберите очередь заново")
+		return
+	}
+	snapshot, err := h.queues.InspectRun(ctx, session.moderationRun)
+	if err != nil {
+		h.answer(ctx, b, query, queue.ErrorText(err))
+		return
+	}
+	text, markup := h.moderationFinishPrompt(ctx, snapshot)
+	if err := h.editMenu(ctx, b, query.From.ID, text, markup); err != nil {
+		h.answer(ctx, b, query, "Не удалось показать подтверждение. Попробуйте ещё раз")
+		return
+	}
+	session.moderationFinishPending = true
+	session.moderationBlocks = false
+	session.moderationBlockIDs = nil
+	session.enteredAt = time.Now()
+	h.stateMu.Lock()
+	h.userState[query.From.ID] = session
+	h.stateMu.Unlock()
+	h.answer(ctx, b, query, "")
+}
+
+func (h *BotHandler) moderationFinishPrompt(ctx context.Context, snapshot queue.Snapshot) (string, *models.InlineKeyboardMarkup) {
+	ref := queue.RunReference{ScheduleID: snapshot.Schedule.ID, ChatID: snapshot.Schedule.ChatID, OpensAt: *snapshot.Schedule.ActiveOpensAt}
+	text := h.moderationHeader(ctx, snapshot.Schedule) + "\n\nЗавершить эту очередь? Запись закроется. Итоговый список участников будет сохранён."
+	markup := &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
+		{{Text: "Да, завершить очередь", CallbackData: "ModerationFinishConfirm:" + moderationRunToken(ref)}},
+		{{Text: "Назад", CallbackData: "ModerationParticipants"}},
+	}}
+	return text, markup
+}
+
+func moderationRunToken(ref queue.RunReference) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d", ref.ScheduleID, ref.ChatID, ref.OpensAt.UnixMicro())))
+	return fmt.Sprintf("%x", sum[:8])
+}
+
+func (h *BotHandler) ConfirmFinishModerationQueue(ctx context.Context, b *bot.Bot, update *models.Update) {
+	session, ok := h.moderationSession(ctx, update)
+	if !ok || !session.moderationSelected || !session.moderationFinishPending || !h.allowed(ctx, updateUserID(update), access.CloseQueue) {
+		return
+	}
+	query := update.CallbackQuery
+	token := moderationRunToken(session.moderationRun)
+	if query.Data != "ModerationFinishConfirm:"+token {
+		h.answer(ctx, b, query, "Кнопка устарела. Выберите очередь заново")
+		return
+	}
+	generation := h.MenuGeneration(query.From.ID)
+	if generation == "" {
+		return
+	}
+	if err := h.queues.CloseRun(ctx, session.moderationRun, query.From.ID, generation+":close:"+token); err != nil {
+		h.answer(ctx, b, query, queue.ErrorText(err))
+		return
+	}
+	_ = h.closeMenu(ctx, b, query.From.ID)
+	h.answer(ctx, b, query, "Очередь завершена")
 }
 
 func (h *BotHandler) ModerationBack(ctx context.Context, b *bot.Bot, update *models.Update) {
@@ -399,6 +476,7 @@ func (h *BotHandler) showModerationList(ctx context.Context, b *bot.Bot, update 
 	text, markup, page := h.moderationList(ctx, snapshots, page)
 	session.moderationSelected = false
 	session.moderationBlocks = false
+	session.moderationFinishPending = false
 	session.moderationBlockIDs = nil
 	session.moderationRun = queue.RunReference{}
 	session.moderationRuns = moderationReferences(snapshots)
@@ -455,7 +533,7 @@ func (h *BotHandler) refreshModerationSession(ctx context.Context, b *bot.Bot, u
 	if session.menu != "moderation" {
 		return lastContent, false
 	}
-	if time.Since(session.enteredAt) > h.settings.Values().TimeForExpiredEditSes || !h.allowed(ctx, userID, access.RemoveParticipants) {
+	if time.Since(session.enteredAt) > h.settings.Values().TimeForExpiredEditSes || !h.canManageQueue(ctx, userID) {
 		_ = h.closeMenu(ctx, b, userID)
 		return lastContent, false
 	}
@@ -465,19 +543,29 @@ func (h *BotHandler) refreshModerationSession(ctx context.Context, b *bot.Bot, u
 		snapshot, err := h.queues.InspectRun(ctx, session.moderationRun)
 		switch {
 		case err == nil:
-			if session.moderationBlocks {
+			if session.moderationFinishPending && !h.allowed(ctx, userID, access.CloseQueue) {
+				session.moderationFinishPending = false
+			}
+			if session.moderationBlocks && !h.allowed(ctx, userID, access.RemoveParticipants) {
+				session.moderationBlocks = false
+				session.moderationBlockIDs = nil
+			}
+			switch {
+			case session.moderationFinishPending:
+				text, markup = h.moderationFinishPrompt(ctx, snapshot)
+			case session.moderationBlocks:
 				var blocks []db.QueueBlock
 				blocks, err = h.queues.Blocks(ctx, session.moderationRun, userID)
 				if err != nil {
 					return lastContent, true
 				}
 				text, markup = moderationBlockList(h.moderationHeader(ctx, snapshot.Schedule), blocks, &session)
-				h.stateMu.Lock()
-				h.userState[userID] = session
-				h.stateMu.Unlock()
-			} else {
-				text, markup = h.moderationParticipants(ctx, snapshot, session)
+			default:
+				text, markup = h.moderationParticipants(ctx, snapshot, session, userID)
 			}
+			h.stateMu.Lock()
+			h.userState[userID] = session
+			h.stateMu.Unlock()
 		case errors.Is(err, queue.ErrClosed), errors.Is(err, queue.ErrStale):
 			text = "Эта очередь закрыта. Выберите другую открытую очередь."
 			markup = &models.InlineKeyboardMarkup{InlineKeyboard: moderationNavigation()}

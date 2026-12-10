@@ -17,11 +17,7 @@ type Authorizer interface {
 	Allowed(context.Context, int64, access.Permission) (bool, error)
 }
 
-type RunReference struct {
-	ScheduleID int
-	ChatID     int64
-	OpensAt    time.Time
-}
+type RunReference = db.QueueRunReference
 
 func (s *Service) SetAuthorizer(authorizer Authorizer) {
 	s.mu.Lock()
