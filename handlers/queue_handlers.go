@@ -32,11 +32,21 @@ func (h *BotHandler) RunOneShotQueue(ctx context.Context, b *bot.Bot, update *mo
 		h.sendSwapInfoMessage(ctx, b, msg.Chat.ID, msg.MessageThreadID, "Заголовок должен быть не длиннее 200 символов")
 		return
 	}
-	if err := h.scheduler.RunInstant(ctx, target, msg.MessageThreadID, title); err != nil {
+	schedule, err := h.scheduler.RunInstant(ctx, target, msg.MessageThreadID, title)
+	if err != nil {
 		h.sendSwapInfoMessage(ctx, b, msg.Chat.ID, msg.MessageThreadID, queue.ErrorText(err))
 		return
 	}
-	h.sendSwapInfoMessage(ctx, b, msg.Chat.ID, msg.MessageThreadID, fmt.Sprintf("Одноразовая очередь откроется через %s.", configDuration(h.settings.Values().OneShotDelay)))
+	if h.queues == nil || schedule.ActiveOpensAt == nil {
+		h.sendSwapInfoMessage(ctx, b, msg.Chat.ID, msg.MessageThreadID, fmt.Sprintf("Одноразовая очередь откроется через %s.", configDuration(h.settings.Values().OneShotDelay)))
+		return
+	}
+	ref := queue.RunReference{ScheduleID: schedule.ID, ChatID: schedule.ChatID, OpensAt: *schedule.ActiveOpensAt}
+	destination := queue.OpeningTarget{ChatID: msg.Chat.ID, ThreadID: msg.MessageThreadID}
+	text := "Очередь откроется " + schedule.ActiveOpensAt.In(u.Moscow()).Format("02.01 в 15:04") + " МСК."
+	if err := h.queues.AnnounceOpening(ctx, ref, destination, text); err != nil {
+		log.Printf("announce manual queue opening: schedule=%d: %v", schedule.ID, err)
+	}
 }
 
 func (h *BotHandler) ActualQueueInfo(ctx context.Context, b *bot.Bot, update *models.Update) {

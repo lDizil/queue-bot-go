@@ -16,7 +16,7 @@ import (
 )
 
 type QueueController interface {
-	Prepare(context.Context, int, time.Time, time.Time) error
+	PrepareScheduled(context.Context, int, time.Time, time.Time) error
 	CancelPending(context.Context, int, time.Time, time.Time) error
 	LegacyMessageDate(context.Context, int) (time.Time, error)
 	Refresh(context.Context, int) error
@@ -28,6 +28,7 @@ type ScheduleStore interface {
 	GetStartupSchedules(context.Context) ([]db.Schedule, error)
 	GetScheduleEntry(context.Context, int) (db.Schedule, error)
 	SyncQueueState(context.Context, int) (db.Schedule, error)
+	IsQueueRunCancelled(context.Context, int, time.Time) (bool, error)
 	AddTemporarySchedule(context.Context, db.Schedule) (int, error)
 	SetLegacyQueueRunBounds(context.Context, int, time.Time, time.Time, int, int) (db.Schedule, error)
 	SetNotified5min(context.Context, int) error
@@ -211,25 +212,25 @@ func (s *Scheduler) reconfigurePending(id int) (db.Schedule, error) {
 	return fresh, errors.Join(cancelErr, err)
 }
 
-func (s *Scheduler) RunInstant(ctx context.Context, chatID int64, threadID int, title string) error {
+func (s *Scheduler) RunInstant(ctx context.Context, chatID int64, threadID int, title string) (db.Schedule, error) {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	values := s.cfg.Values()
-	opensAt := s.clock.Now().Add(values.OneShotDelay)
-	closesAt := opensAt.Add(values.OneShotDuration)
+	opensAt := s.clock.Now().Add(values.OneShotDelay).Truncate(time.Microsecond)
+	closesAt := opensAt.Add(values.OneShotDuration).Truncate(time.Microsecond)
 	schedule := db.Schedule{
 		ChatID: chatID, ThreadID: threadID, Title: title, IsTemporary: true,
 		StartTime: opensAt.In(utils.Moscow()), EndTime: closesAt.In(utils.Moscow()),
-		ActiveOpensAt: &opensAt, ActiveClosesAt: &closesAt,
+		ActiveOpensAt: &opensAt, ActiveClosesAt: &closesAt, ActiveThreadID: &threadID,
 		ActiveCapacity: values.TotalSlotsInQueue, ActiveColumns: values.AmountOfButtonsInRow,
 	}
 	id, err := s.db.AddTemporarySchedule(ctx, schedule)
 	if err != nil {
-		return err
+		return db.Schedule{}, err
 	}
 	schedule.ID = id
 	s.scheduleNext(schedule)
-	return nil
+	return schedule, nil
 }
 
 func (s *Scheduler) run(ctx context.Context, scheduleID int, worker *scheduleWorker) {
@@ -243,8 +244,11 @@ func (s *Scheduler) run(ctx context.Context, scheduleID int, worker *scheduleWor
 			close(worker.done)
 		}
 	}()
-	failures := 0
-	initialRead := true
+	var (
+		failures    int
+		initialRead = true
+		skipThrough time.Time
+	)
 	for ctx.Err() == nil {
 		var (
 			schedule db.Schedule
@@ -293,10 +297,28 @@ func (s *Scheduler) run(ctx context.Context, scheduleID int, worker *scheduleWor
 				}
 				return
 			}
-			opensAt, closesAt, nextErr := nextRun(schedule, s.cfg.Values(), now)
+			lookupFrom := now
+			if skipThrough.After(lookupFrom) {
+				lookupFrom = skipThrough
+			}
+			opensAt, closesAt, nextErr := nextRun(schedule, s.cfg.Values(), lookupFrom)
 			if nextErr != nil {
 				s.logFailure(scheduleID, nextErr)
 				return
+			}
+			cancelled, err := s.db.IsQueueRunCancelled(ctx, scheduleID, opensAt)
+			if err != nil {
+				failures++
+				s.logFailure(scheduleID, err)
+				if !s.wait(ctx, retryDelay(failures, err)) {
+					return
+				}
+				continue
+			}
+			if cancelled {
+				skipThrough = opensAt
+				failures = 0
+				continue
 			}
 			due := opensAt.Add(-5 * time.Minute)
 			if now.Before(due) {
@@ -308,12 +330,18 @@ func (s *Scheduler) run(ctx context.Context, scheduleID int, worker *scheduleWor
 			if !s.claimActive(ctx, scheduleID, worker) {
 				return
 			}
-			if err := s.controller.Prepare(ctx, scheduleID, opensAt, closesAt); err != nil {
+			if err := s.controller.PrepareScheduled(ctx, scheduleID, opensAt, closesAt); err != nil {
 				initialRead = true
 				s.setActive(scheduleID, worker, false)
+				if errors.Is(err, db.ErrQueueStartMissed) || errors.Is(err, db.ErrQueueRunCancelled) {
+					skipThrough = opensAt
+					failures = 0
+					continue
+				}
 				failures++
 				s.logFailure(scheduleID, err)
-				if !s.wait(ctx, retryDelay(failures, err)) {
+				delay := min(retryDelay(failures, err), opensAt.Sub(s.clock.Now()))
+				if !s.wait(ctx, delay) {
 					return
 				}
 				continue
@@ -509,13 +537,13 @@ func nextRun(schedule db.Schedule, values settings.Values, now time.Time) (time.
 	}
 	now = now.In(utils.Moscow())
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, utils.Moscow())
-	for offset := -1; offset <= 14; offset++ {
+	for offset := 0; offset <= 14; offset++ {
 		date := today.AddDate(0, 0, offset)
 		if date.Weekday() != day || utils.WeekTypeForDate(date, anchor, values.Week1Type) != schedule.WeekType {
 			continue
 		}
 		opensAt, closesAt := runBounds(schedule, date)
-		if now.Before(closesAt) {
+		if now.Before(opensAt) {
 			return opensAt, closesAt, nil
 		}
 	}

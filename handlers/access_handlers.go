@@ -78,8 +78,12 @@ func (h *BotHandler) deny(ctx context.Context, b *bot.Bot, update *models.Update
 	}
 	if query := update.CallbackQuery; query != nil {
 		data := menuCallbackData(query.Data)
-		if data == "ManageQueue" || strings.HasPrefix(data, "ManageQueue:") {
-			if _, err := b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{CallbackQueryID: query.ID, Text: "У вас нет доступа к управлению участниками", ShowAlert: true}); err != nil {
+		if data == "ManageQueue" || strings.HasPrefix(data, "ManageQueue:") || data == "CancelOpening" {
+			denial := "У вас нет доступа к управлению участниками"
+			if data == "CancelOpening" {
+				denial = "У вас нет доступа к отмене открытия очереди"
+			}
+			if _, err := b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{CallbackQueryID: query.ID, Text: denial, ShowAlert: true}); err != nil {
 				log.Print("Не удалось показать уведомление о доступе к управлению участниками")
 			}
 			return
@@ -145,6 +149,7 @@ func (h *BotHandler) requireEditor(next bot.HandlerFunc) bot.HandlerFunc {
 var permissionLabels = map[access.Permission]string{
 	access.ViewChatID:          "Просмотр ID чата",
 	access.CreateOneShot:       "Разовые очереди",
+	access.CancelQueueOpening:  "Отмена открытия очередей",
 	access.ManageQueueMessages: "Восстановление и повторная отправка",
 	access.EditSchedule:        "Редактирование расписания",
 	access.ManageChats:         "Добавление и названия чатов",

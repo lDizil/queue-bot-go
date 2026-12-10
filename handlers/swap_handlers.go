@@ -92,11 +92,11 @@ func (h *BotHandler) SwapRequest(ctx context.Context, b *bot.Bot, update *models
 	}
 	text := fmt.Sprintf(
 		"Запрос на обмен местами\n\nПользователь %s (место %d) хочет обменяться с %s (место %d).\n\n%s, подтвердите обмен.",
-		swapUserLabel(requesterEntry.Username),
+		swapUserLabel(requesterEntry.Username, requesterEntry.DisplayName),
 		requesterEntry.Position,
-		swapUserLabel(targetEntry.Username),
+		swapUserLabel(targetEntry.Username, targetEntry.DisplayName),
 		targetEntry.Position,
-		swapUserLabel(targetEntry.Username),
+		swapUserLabel(targetEntry.Username, targetEntry.DisplayName),
 	)
 
 	markup := &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
@@ -118,24 +118,33 @@ func (h *BotHandler) SwapRequest(ctx context.Context, b *bot.Bot, update *models
 		return
 	}
 
-	h.swapMu.Lock()
-	h.pendingSwaps[requestID] = swapRequest{
-		ID:                requestID,
-		ScheduleID:        scheduleID,
-		ChatID:            chatID,
-		ThreadID:          threadID,
-		MessageID:         sent.ID,
-		RequesterUserID:   requesterEntry.UserID,
-		RequesterUsername: requesterEntry.Username,
-		RequesterPosition: requesterEntry.Position,
-		RequesterEntryID:  requesterEntry.ID,
-		TargetUserID:      targetEntry.UserID,
-		TargetUsername:    targetEntry.Username,
-		TargetPosition:    targetEntry.Position,
-		TargetEntryID:     targetEntry.ID,
-		QueueMessageID:    *schedule.QueueMesID,
-		ExpiresAt:         time.Now().Add(swapRequestTTL),
+	req := swapRequest{
+		ID:                   requestID,
+		ScheduleID:           scheduleID,
+		ChatID:               chatID,
+		ThreadID:             threadID,
+		MessageID:            sent.ID,
+		RequesterUserID:      requesterEntry.UserID,
+		RequesterUsername:    requesterEntry.Username,
+		RequesterDisplayName: requesterEntry.DisplayName,
+		RequesterPosition:    requesterEntry.Position,
+		RequesterEntryID:     requesterEntry.ID,
+		TargetUserID:         targetEntry.UserID,
+		TargetUsername:       targetEntry.Username,
+		TargetDisplayName:    targetEntry.DisplayName,
+		TargetPosition:       targetEntry.Position,
+		TargetEntryID:        targetEntry.ID,
+		QueueMessageID:       *schedule.QueueMesID,
+		ExpiresAt:            time.Now().Add(swapRequestTTL),
 	}
+	if err := h.registerSwapCleanup(ctx, b, req); err != nil {
+		log.Printf("[swap] ошибка сохранения удаления запроса (request=%s). %v", requestID, err)
+		h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Не удалось сохранить запрос на обмен, попробуйте позже")
+		return
+	}
+
+	h.swapMu.Lock()
+	h.pendingSwaps[requestID] = req
 	h.swapMu.Unlock()
 
 	go h.expireSwapRequest(requestID)
@@ -168,6 +177,7 @@ func (h *BotHandler) SwapConfirm(ctx context.Context, b *bot.Bot, update *models
 	}
 
 	if !ok {
+		h.clearStaleSwapButtons(ctx, b, query, requestID)
 		b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
 			CallbackQueryID: query.ID,
 			Text:            "Запрос уже обработан или истек",
@@ -191,8 +201,8 @@ func (h *BotHandler) SwapConfirm(ctx context.Context, b *bot.Bot, update *models
 		case err == nil:
 			resultText = fmt.Sprintf(
 				"Обмен выполнен успешно: %s теперь на месте %d, %s теперь на месте %d",
-				swapUserLabel(req.RequesterUsername), req.TargetPosition,
-				swapUserLabel(req.TargetUsername), req.RequesterPosition,
+				swapUserLabel(req.RequesterUsername, req.RequesterDisplayName), req.TargetPosition,
+				swapUserLabel(req.TargetUsername, req.TargetDisplayName), req.RequesterPosition,
 			)
 			callbackText = "Обмен подтвержден"
 
@@ -245,6 +255,7 @@ func (h *BotHandler) SwapReject(ctx context.Context, b *bot.Bot, update *models.
 	}
 
 	if !ok {
+		h.clearStaleSwapButtons(ctx, b, query, requestID)
 		b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
 			CallbackQueryID: query.ID,
 			Text:            "Запрос уже обработан или истек",
@@ -253,7 +264,7 @@ func (h *BotHandler) SwapReject(ctx context.Context, b *bot.Bot, update *models.
 		return
 	}
 
-	resultText := fmt.Sprintf("%s отказался от обмена местами", swapUserLabel(req.TargetUsername))
+	resultText := fmt.Sprintf("%s отказался от обмена местами", swapUserLabel(req.TargetUsername, req.TargetDisplayName))
 	h.finishSwapRequest(ctx, b, req, resultText)
 
 	b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
@@ -336,13 +347,59 @@ func (h *BotHandler) nextSwapRequestID() (string, error) {
 	return hex.EncodeToString(value[:]), nil
 }
 
+func swapCleanupRef(req swapRequest) db.MenuCleanup {
+	return db.MenuCleanup{
+		Generation: "swap-" + req.ID,
+		OwnerID:    req.RequesterUserID,
+		ChatID:     req.ChatID,
+		ThreadID:   req.ThreadID,
+		MessageID:  req.MessageID,
+		Deadline:   req.ExpiresAt.Add(swapResultDeleteTTL),
+	}
+}
+
+func (h *BotHandler) registerSwapCleanup(ctx context.Context, b *bot.Bot, req swapRequest) error {
+	ref := swapCleanupRef(req)
+	h.menusMu.Lock()
+	defer h.menusMu.Unlock()
+	h.queueMenuCleanupLocked(ref)
+	if h.db == nil {
+		return nil
+	}
+	if err := h.db.SaveMenuCleanup(ctx, ref); err != nil {
+		ref.Deadline = time.Now()
+		h.queueMenuCleanupLocked(ref)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if deleteErr := h.deleteMenuLocked(cleanupCtx, b, ref); deleteErr != nil {
+			h.clearSwapButtons(cleanupCtx, b, req.ChatID, req.MessageID)
+		}
+		return err
+	}
+	return nil
+}
+
 func (h *BotHandler) expireSwapRequest(requestID string) {
-	timer := time.NewTimer(swapRequestTTL)
+	h.swapMu.RLock()
+	req, ok := h.pendingSwaps[requestID]
+	h.swapMu.RUnlock()
+	if !ok {
+		return
+	}
+	timer := time.NewTimer(time.Until(req.ExpiresAt))
 	defer timer.Stop()
-	<-timer.C
+	ctx := h.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
 
 	h.swapMu.Lock()
-	req, ok := h.pendingSwaps[requestID]
+	req, ok = h.pendingSwaps[requestID]
 	if ok {
 		delete(h.pendingSwaps, requestID)
 	}
@@ -352,10 +409,22 @@ func (h *BotHandler) expireSwapRequest(requestID string) {
 		return
 	}
 
-	h.finishSwapRequest(context.Background(), h.b, req, "Время подтверждения истекло. Обмен не выполнен")
+	finishCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	h.finishSwapRequest(finishCtx, h.b, req, "Время подтверждения истекло. Обмен не выполнен")
 }
 
 func (h *BotHandler) finishSwapRequest(ctx context.Context, b *bot.Bot, req swapRequest, resultText string) {
+	ref := swapCleanupRef(req)
+	ref.Deadline = time.Now().Add(swapResultDeleteTTL)
+	h.menusMu.Lock()
+	h.queueMenuCleanupLocked(ref)
+	if h.db != nil {
+		if err := h.db.SaveMenuCleanup(ctx, ref); err != nil {
+			log.Printf("[swap] ошибка обновления срока удаления запроса (request=%s). %v", req.ID, err)
+		}
+	}
+	h.menusMu.Unlock()
 	if b == nil {
 		return
 	}
@@ -368,21 +437,52 @@ func (h *BotHandler) finishSwapRequest(ctx context.Context, b *bot.Bot, req swap
 	})
 	if err != nil {
 		log.Printf("[swap] ошибка изменения результата запроса (request=%s). %v", req.ID, err)
+		h.clearSwapButtons(ctx, b, req.ChatID, req.MessageID)
 	}
+}
 
-	go func(chatID int64, messageID int) {
-		timer := time.NewTimer(swapResultDeleteTTL)
-		defer timer.Stop()
-		<-timer.C
-
-		_, err := b.DeleteMessage(context.Background(), &bot.DeleteMessageParams{
-			ChatID:    chatID,
-			MessageID: messageID,
-		})
-		if err != nil {
-			log.Printf("[swap] ошибка удаления результата запроса (message=%d). %v", messageID, err)
+func (h *BotHandler) clearStaleSwapButtons(ctx context.Context, b *bot.Bot, query *models.CallbackQuery, requestID string) {
+	message := query.Message.Message
+	if message == nil || message.ID <= 0 || message.EphemeralMessageID != 0 || message.ReplyMarkup == nil {
+		return
+	}
+	confirm, reject := "SwapConfirm:"+requestID, "SwapReject:"+requestID
+	if query.Data != confirm && query.Data != reject {
+		return
+	}
+	var matched bool
+	for _, row := range message.ReplyMarkup.InlineKeyboard {
+		for _, button := range row {
+			if button.CallbackData != confirm && button.CallbackData != reject {
+				return
+			}
+			matched = matched || button.CallbackData == query.Data
 		}
-	}(req.ChatID, req.MessageID)
+	}
+	if !matched {
+		return
+	}
+	h.swapMu.RLock()
+	for _, req := range h.pendingSwaps {
+		if req.ChatID == message.Chat.ID && req.MessageID == message.ID {
+			h.swapMu.RUnlock()
+			return
+		}
+	}
+	h.swapMu.RUnlock()
+	h.clearSwapButtons(ctx, b, message.Chat.ID, message.ID)
+}
+
+func (h *BotHandler) clearSwapButtons(ctx context.Context, b *bot.Bot, chatID int64, messageID int) {
+	if b == nil {
+		return
+	}
+	if _, err := b.EditMessageReplyMarkup(ctx, &bot.EditMessageReplyMarkupParams{
+		ChatID: chatID, MessageID: messageID,
+		ReplyMarkup: &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{}},
+	}); err != nil {
+		log.Printf("[swap] ошибка удаления кнопок запроса (message=%d). %v", messageID, err)
+	}
 }
 
 func (h *BotHandler) sendSwapInfoMessage(ctx context.Context, b *bot.Bot, chatID int64, threadID int, text string) {
@@ -400,11 +500,12 @@ func (h *BotHandler) sendSwapInfoMessage(ctx context.Context, b *bot.Bot, chatID
 	}
 }
 
-func swapUserLabel(username string) string {
-	username = strings.TrimSpace(username)
-	if username == "" {
-		return "пользователь"
+func swapUserLabel(username, displayName string) string {
+	if username = strings.TrimSpace(username); username != "" {
+		return "@" + username
 	}
-
-	return "@" + username
+	if displayName = strings.Join(strings.Fields(displayName), " "); displayName != "" {
+		return displayName
+	}
+	return "пользователь"
 }

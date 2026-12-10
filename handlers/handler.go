@@ -56,26 +56,28 @@ type BotHandler struct {
 type SchedulerManager interface {
 	ScheduleNext(schedule db.Schedule)
 	RemoveSchedule(scheduleID int)
-	RunInstant(ctx context.Context, chatID int64, threadID int, title string) error
+	RunInstant(ctx context.Context, chatID int64, threadID int, title string) (db.Schedule, error)
 	Reconfigure() error
 }
 
 type swapRequest struct {
-	ID                string
-	ScheduleID        int
-	ChatID            int64
-	ThreadID          int
-	MessageID         int
-	RequesterUserID   int64
-	RequesterUsername string
-	RequesterPosition int
-	RequesterEntryID  int
-	TargetUserID      int64
-	TargetUsername    string
-	TargetPosition    int
-	TargetEntryID     int
-	QueueMessageID    int
-	ExpiresAt         time.Time
+	ID                   string
+	ScheduleID           int
+	ChatID               int64
+	ThreadID             int
+	MessageID            int
+	RequesterUserID      int64
+	RequesterUsername    string
+	RequesterDisplayName string
+	RequesterPosition    int
+	RequesterEntryID     int
+	TargetUserID         int64
+	TargetUsername       string
+	TargetDisplayName    string
+	TargetPosition       int
+	TargetEntryID        int
+	QueueMessageID       int
+	ExpiresAt            time.Time
 }
 
 func (h *BotHandler) SetScheduler(s SchedulerManager) {

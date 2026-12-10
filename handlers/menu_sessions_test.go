@@ -499,7 +499,7 @@ func (api *menuTestAPI) Do(request *http.Request) (*http.Response, error) {
 			api.nextMessageID++
 			result = map[string]any{"message_id": 500 + api.nextMessageID, "chat": map[string]any{"id": chatID}, "message_thread_id": threadID}
 		}
-	} else if method == "editMessageText" {
+	} else if method == "editMessageText" || method == "editMessageReplyMarkup" {
 		result = map[string]any{"message_id": 501, "chat": map[string]any{"id": -100}}
 	}
 	return menuTestResponse(map[string]any{"ok": true, "result": result})

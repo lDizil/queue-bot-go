@@ -43,6 +43,18 @@ type Store interface {
 	GetActiveScheduleByTopic(context.Context, int64, int) (db.Schedule, error)
 	GetQueue(context.Context, int) ([]db.QueueEntry, error)
 	BeginQueueRun(context.Context, int, time.Time, time.Time, int, int) (db.Schedule, error)
+	BeginScheduledQueueRun(context.Context, int, time.Time, time.Time, int, int) (db.Schedule, error)
+	IsQueueRunCancelled(context.Context, int, time.Time) (bool, error)
+	ReserveOpeningNotice(context.Context, int, time.Time, int64, int, string) (db.OpeningNotice, bool, error)
+	ClaimOpeningNotice(context.Context, int64) (bool, error)
+	ReleaseOpeningNoticeClaim(context.Context, int64) error
+	CompleteUnsentOpeningNotice(context.Context, int64) error
+	BindOpeningNotice(context.Context, int64, int) error
+	GetOpeningNotice(context.Context, int64, int) (db.OpeningNotice, error)
+	ListOpeningNoticeUpdates(context.Context, int, int64, int) ([]db.OpeningNotice, error)
+	MarkOpeningNoticeApplied(context.Context, int64, int) error
+	CancelQueueOpening(context.Context, int64, int) (db.Schedule, error)
+	CancelPendingQueueRun(context.Context, int, time.Time, time.Time) error
 	FinishQueueRun(context.Context, int) error
 	SetQueueMessageID(context.Context, int, int) error
 	DeleteScheduleEntry(context.Context, int) error
@@ -66,6 +78,8 @@ type Messenger interface {
 	EditQueue(context.Context, Snapshot, int) error
 	RetireQueue(context.Context, int64, int) error
 	NotifyQueue(context.Context, db.Schedule, string) error
+	SendOpeningNotice(context.Context, db.Schedule, OpeningTarget, string) (int, error)
+	EditOpeningNotice(context.Context, db.OpeningNotice, OpeningNoticeStatus) error
 }
 
 type LegacyMessenger interface {
@@ -85,21 +99,22 @@ type Reference struct {
 }
 
 type queueState struct {
-	mu           sync.Mutex
-	render       chan struct{}
-	pending      bool
-	inflight     bool
-	dirty        bool
-	readyAt      time.Time
-	closing      bool
-	deleting     bool
-	publish      bool
-	chatID       int64
-	uncertain    bool
-	seen         map[string]time.Time
-	publication  *publication
-	cancellation *Snapshot
-	cleanup      map[int]messageCleanup
+	mu            sync.Mutex
+	render        chan struct{}
+	pending       bool
+	inflight      bool
+	dirty         bool
+	readyAt       time.Time
+	closing       bool
+	deleting      bool
+	publish       bool
+	chatID        int64
+	uncertain     bool
+	seen          map[string]time.Time
+	publication   *publication
+	cancellation  *Snapshot
+	cleanup       map[int]messageCleanup
+	openingCursor int64
 }
 
 type publication struct {
@@ -114,28 +129,32 @@ type messageCleanup struct {
 }
 
 type Service struct {
-	store      Store
-	settings   *settings.Manager
-	messenger  Messenger
-	ctx        context.Context
-	cancel     context.CancelFunc
-	mu         sync.Mutex
-	states     map[int]*queueState
-	jobs       chan int
-	wg         sync.WaitGroup
-	now        func() time.Time
-	cooldowns  map[int64]cooldown
-	authorizer Authorizer
+	store         Store
+	settings      *settings.Manager
+	messenger     Messenger
+	ctx           context.Context
+	cancel        context.CancelFunc
+	mu            sync.Mutex
+	states        map[int]*queueState
+	jobs          chan int
+	wg            sync.WaitGroup
+	now           func() time.Time
+	cooldowns     map[int64]cooldown
+	authorizer    Authorizer
+	openingMu     sync.Mutex
+	openingWrites map[int64]openingWrite
 }
 
 func NewService(ctx context.Context, store Store, cfg *settings.Manager, messenger Messenger) *Service {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Service{store: store, settings: cfg, messenger: messenger, ctx: ctx, cancel: cancel,
-		states: make(map[int]*queueState), jobs: make(chan int, 128), now: time.Now, cooldowns: make(map[int64]cooldown)}
+		states: make(map[int]*queueState), jobs: make(chan int, 128), now: time.Now, cooldowns: make(map[int64]cooldown), openingWrites: make(map[int64]openingWrite)}
 	for range cfg.Values().UpdateWorkers {
 		s.wg.Add(1)
 		go s.worker()
 	}
+	s.wg.Add(1)
+	go s.openingWorker()
 	return s
 }
 
@@ -155,7 +174,15 @@ func (s *Service) state(id int) *queueState {
 	return state
 }
 
-func (s *Service) Prepare(ctx context.Context, id int, opensAt, closesAt time.Time) (result error) {
+func (s *Service) Prepare(ctx context.Context, id int, opensAt, closesAt time.Time) error {
+	return s.prepare(ctx, id, opensAt, closesAt, false)
+}
+
+func (s *Service) PrepareScheduled(ctx context.Context, id int, opensAt, closesAt time.Time) error {
+	return s.prepare(ctx, id, opensAt, closesAt, true)
+}
+
+func (s *Service) prepare(ctx context.Context, id int, opensAt, closesAt time.Time, scheduled bool) (result error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	state := s.state(id)
@@ -173,7 +200,11 @@ func (s *Service) Prepare(ctx context.Context, id int, opensAt, closesAt time.Ti
 		return err
 	}
 	values := s.settings.Values()
-	_, err = s.store.BeginQueueRun(ctx, id, opensAt, closesAt, values.TotalSlotsInQueue, values.AmountOfButtonsInRow)
+	if scheduled {
+		_, err = s.store.BeginScheduledQueueRun(ctx, id, opensAt, closesAt, values.TotalSlotsInQueue, values.AmountOfButtonsInRow)
+	} else {
+		_, err = s.store.BeginQueueRun(ctx, id, opensAt, closesAt, values.TotalSlotsInQueue, values.AmountOfButtonsInRow)
+	}
 	if err != nil {
 		state.uncertain = true
 		return err
@@ -374,6 +405,9 @@ func (s *Service) cleanupMessages(ctx context.Context, id int, state *queueState
 			return s.messenger.RetireQueue(ctx, cleanup.chatID, messageID)
 		})
 		if err == nil || errors.Is(err, ErrMessageMissing) {
+			if notice, readErr := s.store.GetOpeningNotice(ctx, chatID, messageID); readErr == nil && notice.IsQueuePreview {
+				_ = s.store.MarkOpeningNoticeApplied(ctx, notice.ID, notice.Status)
+			}
 			state.mu.Lock()
 			if state.cleanup[messageID] == cleanup {
 				delete(state.cleanup, messageID)
@@ -503,6 +537,13 @@ func (s *Service) close(ctx context.Context, id int, state *queueState) error {
 }
 
 func (s *Service) Notify(ctx context.Context, schedule db.Schedule, text string) (result error) {
+	if schedule.ActiveOpensAt != nil && s.now().Before(*schedule.ActiveOpensAt) {
+		threadID := schedule.ThreadID
+		if schedule.ActiveThreadID != nil {
+			threadID = *schedule.ActiveThreadID
+		}
+		return s.announceOpening(ctx, RunReference{ScheduleID: schedule.ID, ChatID: schedule.ChatID, OpensAt: *schedule.ActiveOpensAt}, OpeningTarget{ChatID: schedule.ChatID, ThreadID: threadID}, text, true)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	state := s.state(schedule.ID)
@@ -511,9 +552,15 @@ func (s *Service) Notify(ctx context.Context, schedule db.Schedule, text string)
 	}
 	defer func() { s.finishHTTP(state, schedule.ID, result, false) }()
 	state.mu.Lock()
-	state.chatID = schedule.ChatID
+	current, err := s.readSchedule(ctx, schedule.ID, state)
+	if err == nil && (!sameRun(current, schedule.ActiveOpensAt, schedule.ActiveClosesAt) || state.closing || state.deleting) {
+		err = ErrStale
+	}
 	state.mu.Unlock()
-	return s.callHTTP(ctx, schedule.ChatID, func() error { return s.messenger.NotifyQueue(ctx, schedule, text) })
+	if err != nil {
+		return err
+	}
+	return s.callHTTP(ctx, current.ChatID, func() error { return s.messenger.NotifyQueue(ctx, current, text) })
 }
 
 func (s *Service) CancelPending(ctx context.Context, id int, expectedOpensAt, expectedClosesAt time.Time) (result error) {
@@ -547,7 +594,11 @@ func (s *Service) CancelPending(ctx context.Context, id int, expectedOpensAt, ex
 		}
 		closed.Status = u.QueueClosed
 		state.cancellation = &closed
-		if err := s.store.FinishQueueRun(ctx, id); err != nil {
+		if err := s.store.CancelPendingQueueRun(ctx, id, expectedOpensAt, expectedClosesAt); err != nil {
+			if errors.Is(err, db.ErrQueueStartMissed) {
+				state.cancellation = nil
+				return nil
+			}
 			state.uncertain = true
 			s.reconcileWrites(ctx, state, id)
 			s.scheduleUpdate(state, id, 2*time.Second)
@@ -843,10 +894,10 @@ func (s *Service) Repost(ctx context.Context, ref Reference) (result error) {
 		return err
 	}
 	if err := s.cleanupMessages(ctx, schedule.ID, state); err != nil {
+		log.Printf("[queue] retire previous message: schedule=%d message=%d: %v", schedule.ID, ref.MessageID, err)
 		state.mu.Lock()
-		s.scheduleUpdate(state, schedule.ID, 2*time.Second)
+		s.scheduleRetry(state, schedule.ID, 2*time.Second)
 		state.mu.Unlock()
-		return err
 	}
 	return nil
 }
@@ -906,7 +957,11 @@ func (s *Service) worker() {
 			state.mu.Unlock()
 			ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 			err := s.refresh(ctx, id, state)
+			noticeErr := s.cleanupOpeningNotices(ctx, id)
 			cancel()
+			if noticeErr != nil && s.ctx.Err() == nil {
+				log.Printf("[queue] opening notices schedule=%d: %v", id, noticeErr)
+			}
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) && s.ctx.Err() == nil {
 				log.Printf("[queue] refresh schedule=%d: %v", id, err)
 			}
@@ -921,11 +976,20 @@ func ErrorText(err error) string {
 		seconds := max(1, int((time.Until(blocked.Until)+time.Second-1)/time.Second))
 		return fmt.Sprintf("После удаления из очереди повторный вход временно закрыт. Попробуйте через %d сек.", seconds)
 	}
+	if errors.Is(err, db.ErrActiveQueueNotFound) {
+		return "В этой теме сейчас нет активной очереди"
+	}
 	if errors.Is(err, db.ErrTopicBusy) {
 		return "В этой теме уже есть действующая очередь"
 	}
 	if errors.Is(err, db.ErrQueueStateChanged) {
 		return ErrChanged.Error()
+	}
+	if errors.Is(err, db.ErrQueueStartMissed) {
+		return "Время открытия уже наступило; отменить или создать этот запуск нельзя"
+	}
+	if errors.Is(err, db.ErrQueueRunCancelled) {
+		return "Этот запуск очереди отменён"
 	}
 	for _, known := range []error{ErrClosed, ErrStale, ErrNotJoined, ErrAlreadyJoined, ErrOccupied, ErrForbidden, ErrChanged, ErrFull, ErrPosition, ErrBlockDuration, ErrBlockChanged} {
 		if errors.Is(err, known) {

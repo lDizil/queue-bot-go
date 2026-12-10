@@ -158,14 +158,18 @@ func topicAvailable(ctx context.Context, tx pgx.Tx, chatID int64, threadID, excl
 }
 
 func (db *DBRepository) BeginQueueRun(ctx context.Context, scheduleID int, opensAt, closesAt time.Time, capacity, columns int) (Schedule, error) {
-	return db.setQueueRun(ctx, scheduleID, opensAt, closesAt, capacity, columns, false)
+	return db.setQueueRun(ctx, scheduleID, opensAt, closesAt, capacity, columns, false, false)
+}
+
+func (db *DBRepository) BeginScheduledQueueRun(ctx context.Context, scheduleID int, opensAt, closesAt time.Time, capacity, columns int) (Schedule, error) {
+	return db.setQueueRun(ctx, scheduleID, opensAt, closesAt, capacity, columns, false, true)
 }
 
 func (db *DBRepository) SetLegacyQueueRunBounds(ctx context.Context, scheduleID int, opensAt, closesAt time.Time, capacity, columns int) (Schedule, error) {
-	return db.setQueueRun(ctx, scheduleID, opensAt, closesAt, capacity, columns, true)
+	return db.setQueueRun(ctx, scheduleID, opensAt, closesAt, capacity, columns, true, false)
 }
 
-func (db *DBRepository) setQueueRun(ctx context.Context, scheduleID int, opensAt, closesAt time.Time, capacity, columns int, legacy bool) (Schedule, error) {
+func (db *DBRepository) setQueueRun(ctx context.Context, scheduleID int, opensAt, closesAt time.Time, capacity, columns int, legacy, scheduled bool) (Schedule, error) {
 	if !closesAt.After(opensAt) || capacity <= 0 || columns <= 0 {
 		return Schedule{}, ErrQueueStateChanged
 	}
@@ -196,6 +200,22 @@ func (db *DBRepository) setQueueRun(ctx context.Context, scheduleID int, opensAt
 	if err := topicAvailable(ctx, tx, schedule.ChatID, schedule.ThreadID, scheduleID); err != nil {
 		return Schedule{}, err
 	}
+	if scheduled {
+		var cancelled bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM queue_run_cancellations WHERE schedule_id=$1 AND opens_at=$2)", scheduleID, opensAt).Scan(&cancelled); err != nil {
+			return Schedule{}, err
+		}
+		if cancelled {
+			return Schedule{}, ErrQueueRunCancelled
+		}
+		var pending bool
+		if err := tx.QueryRow(ctx, "SELECT clock_timestamp()<$1", opensAt).Scan(&pending); err != nil {
+			return Schedule{}, err
+		}
+		if !pending {
+			return Schedule{}, ErrQueueStartMissed
+		}
+	}
 	if !legacy {
 		if _, err := tx.Exec(ctx, "DELETE FROM queue_entries WHERE schedule_id = $1", scheduleID); err != nil {
 			return Schedule{}, err
@@ -211,7 +231,10 @@ func (db *DBRepository) setQueueRun(ctx context.Context, scheduleID int, opensAt
    notified_5min = CASE WHEN $6 THEN notified_5min ELSE false END,
    notified_1min = CASE WHEN $6 THEN notified_1min ELSE false END,
    notified_open = CASE WHEN $6 THEN notified_open ELSE false END
-   WHERE id = $1 RETURNING `+scheduleColumns, scheduleID, opensAt, closesAt, capacity, columns, legacy))
+   WHERE id = $1 AND (NOT $7 OR clock_timestamp() < $2) RETURNING `+scheduleColumns, scheduleID, opensAt, closesAt, capacity, columns, legacy, scheduled))
+	if errors.Is(err, pgx.ErrNoRows) && scheduled {
+		return Schedule{}, ErrQueueStartMissed
+	}
 	if err != nil {
 		return Schedule{}, err
 	}
@@ -225,6 +248,16 @@ func (db *DBRepository) FinishQueueRun(ctx context.Context, scheduleID int) erro
 	}
 	defer tx.Rollback(ctx)
 	if err := lockQueue(ctx, tx, scheduleID); err != nil {
+		return err
+	}
+	if err := finishQueueRun(ctx, tx, scheduleID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func finishQueueRun(ctx context.Context, tx pgx.Tx, scheduleID int) error {
+	if err := closeOpeningNotices(ctx, tx, scheduleID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, "DELETE FROM queue_entries WHERE schedule_id = $1", scheduleID); err != nil {
@@ -241,7 +274,7 @@ func (db *DBRepository) FinishQueueRun(ctx context.Context, scheduleID int) erro
   notified_5min = false, notified_1min = false, notified_open = false WHERE id = $1`, scheduleID); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (db *DBRepository) BackfillChatIDs(ctx context.Context, defaultChatID int64) error {
@@ -250,8 +283,21 @@ func (db *DBRepository) BackfillChatIDs(ctx context.Context, defaultChatID int64
 }
 
 func (db *DBRepository) DeleteScheduleEntry(ctx context.Context, scheduleID int) error {
-	_, err := db.pool.Exec(ctx, "DELETE FROM schedules WHERE id = $1", scheduleID)
-	return err
+	tx, err := db.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := lockQueue(ctx, tx, scheduleID); err != nil {
+		return err
+	}
+	if err := closeOpeningNotices(ctx, tx, scheduleID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM schedules WHERE id=$1", scheduleID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (db *DBRepository) SyncQueueState(ctx context.Context, scheduleID int) (Schedule, error) {

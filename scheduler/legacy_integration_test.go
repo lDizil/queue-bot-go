@@ -158,6 +158,14 @@ func (*legacyTestMessenger) SendQueue(context.Context, queue.Snapshot) (int, err
 func (*legacyTestMessenger) RetireQueue(context.Context, int64, int) error          { return nil }
 func (*legacyTestMessenger) NotifyQueue(context.Context, db.Schedule, string) error { return nil }
 
+func (*legacyTestMessenger) SendOpeningNotice(context.Context, db.Schedule, queue.OpeningTarget, string) (int, error) {
+	return 0, errors.New("legacy recovery must not send an opening notice")
+}
+
+func (*legacyTestMessenger) EditOpeningNotice(context.Context, db.OpeningNotice, queue.OpeningNoticeStatus) error {
+	return errors.New("legacy recovery must not edit an opening notice")
+}
+
 func (messenger *legacyTestMessenger) QueueMessageDate(context.Context, db.Schedule, int) (time.Time, error) {
 	return messenger.sentAt, nil
 }

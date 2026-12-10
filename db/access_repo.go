@@ -27,7 +27,7 @@ func (db *DBRepository) BootstrapAdmins(ctx context.Context, ids []int64) error 
 			return err
 		}
 		var permissions []string
-		for _, permission := range access.AllPermissions() {
+		for _, permission := range access.LegacyBootstrapPermissions() {
 			permissions = append(permissions, string(permission))
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO admin_permissions (user_id, permission)

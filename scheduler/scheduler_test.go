@@ -33,9 +33,11 @@ func testManager(t *testing.T) *settings.Manager {
 }
 
 type mockScheduleStore struct {
-	mu     sync.Mutex
-	rows   map[int]db.Schedule
-	nextID int
+	mu                   sync.Mutex
+	rows                 map[int]db.Schedule
+	nextID               int
+	cancelled            map[int]map[time.Time]bool
+	cancellationFailures int
 }
 
 func (m *mockScheduleStore) GetStartupSchedules(context.Context) ([]db.Schedule, error) {
@@ -61,6 +63,18 @@ func (m *mockScheduleStore) GetScheduleEntry(ctx context.Context, id int) (db.Sc
 }
 func (m *mockScheduleStore) SyncQueueState(ctx context.Context, id int) (db.Schedule, error) {
 	return m.GetScheduleEntry(ctx, id)
+}
+func (m *mockScheduleStore) IsQueueRunCancelled(ctx context.Context, id int, opensAt time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cancellationFailures > 0 {
+		m.cancellationFailures--
+		return false, errors.New("cancellation lookup unavailable")
+	}
+	return m.cancelled[id][opensAt.UTC()], nil
 }
 func (m *mockScheduleStore) AddTemporarySchedule(ctx context.Context, row db.Schedule) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -116,7 +130,7 @@ type mockController struct {
 	now                                                 func() time.Time
 }
 
-func (m *mockController) Prepare(ctx context.Context, id int, opensAt, closesAt time.Time) error {
+func (m *mockController) PrepareScheduled(ctx context.Context, id int, opensAt, closesAt time.Time) error {
 	m.prepareCalls++
 	if m.prepareErr != nil {
 		return m.prepareErr
@@ -212,7 +226,9 @@ func TestNextRunUsesMondayParityAndCrossMidnight(t *testing.T) {
 	}{
 		{"before anchor", db.Schedule{DayOfWeek: "monday", WeekType: "even", StartTime: makeTimeOnly(10, 0), EndTime: makeTimeOnly(11, 0)}, moscowDate(1, 12, 0), moscowDate(14, 10, 0), moscowDate(14, 11, 0)},
 		{"anchor week from Wednesday", db.Schedule{DayOfWeek: "sunday", WeekType: "odd", StartTime: makeTimeOnly(10, 0), EndTime: makeTimeOnly(11, 0)}, moscowDate(9, 12, 0), moscowDate(13, 10, 0), moscowDate(13, 11, 0)},
-		{"running after midnight", db.Schedule{DayOfWeek: "monday", WeekType: "odd", StartTime: makeTimeOnly(23, 0), EndTime: makeTimeOnly(1, 0)}, moscowDate(8, 0, 30), moscowDate(7, 23, 0), moscowDate(8, 1, 0)},
+		{"unprepared after midnight", db.Schedule{DayOfWeek: "monday", WeekType: "odd", StartTime: makeTimeOnly(23, 0), EndTime: makeTimeOnly(1, 0)}, moscowDate(8, 0, 30), moscowDate(21, 23, 0), moscowDate(22, 1, 0)},
+		{"at opening", db.Schedule{DayOfWeek: "monday", WeekType: "odd", StartTime: makeTimeOnly(10, 0), EndTime: makeTimeOnly(11, 0)}, moscowDate(7, 10, 0), moscowDate(21, 10, 0), moscowDate(21, 11, 0)},
+		{"unprepared while running", db.Schedule{DayOfWeek: "monday", WeekType: "odd", StartTime: makeTimeOnly(10, 0), EndTime: makeTimeOnly(11, 0)}, moscowDate(7, 10, 30), moscowDate(21, 10, 0), moscowDate(21, 11, 0)},
 		{"ended today", db.Schedule{DayOfWeek: "monday", WeekType: "odd", StartTime: makeTimeOnly(10, 0), EndTime: makeTimeOnly(11, 0)}, moscowDate(7, 11, 0), moscowDate(21, 10, 0), moscowDate(21, 11, 0)},
 	}
 	for _, test := range cases {
@@ -343,7 +359,9 @@ func (*blockingController) CancelPending(context.Context, int, time.Time, time.T
 func (*blockingController) LegacyMessageDate(context.Context, int) (time.Time, error) {
 	return time.Time{}, errors.New("date unavailable")
 }
-func (*blockingController) Prepare(context.Context, int, time.Time, time.Time) error { return nil }
+func (*blockingController) PrepareScheduled(context.Context, int, time.Time, time.Time) error {
+	return nil
+}
 func (b *blockingController) Refresh(ctx context.Context, id int) error {
 	if id == 1 {
 		close(b.blocked)

@@ -29,7 +29,7 @@ func (s *Service) finishHTTP(state *queueState, id int, err error, retry bool) {
 	<-state.render
 	state.inflight = false
 	if retry && err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		s.scheduleRetry(state, id, 2*time.Second)
+		s.scheduleRetry(state, id, httpRetryDelay(err))
 		return
 	}
 	if state.dirty {
@@ -43,4 +43,13 @@ func (s *Service) scheduleRetry(state *queueState, id int, delay time.Duration) 
 	}
 	state.dirty = true
 	s.scheduleUpdate(state, id, 0)
+}
+
+func httpRetryDelay(err error) time.Duration {
+	delay := 2 * time.Second
+	var limited RetryAfterError
+	if errors.As(err, &limited) {
+		delay = max(delay, limited.RetryAfter())
+	}
+	return delay
 }
