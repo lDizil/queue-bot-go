@@ -21,7 +21,7 @@ func TestModerationSDKDeniedSharedButtonShowsAlertWithoutChatMessages(t *testing
 		t.Fatalf("denial added chat messages or failed to answer both buttons: %+v", requests)
 	}
 	for _, request := range requests {
-		if request.method != "answerCallbackQuery" || request.values["show_alert"] != "true" || !strings.Contains(request.values["text"], "нет доступа к управлению участниками") {
+		if request.method != "answerCallbackQuery" || request.values["show_alert"] != "true" || !strings.Contains(request.values["text"], "нет доступа к управлению очередью") {
 			t.Fatalf("shared button did not show a private denial alert: %+v", request)
 		}
 	}

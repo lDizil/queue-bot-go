@@ -344,6 +344,16 @@ func (scheduler *chatTestScheduler) RunInstant(_ context.Context, chat int64, th
 	scheduler.calls = append(scheduler.calls, instantCall{chat, thread, title})
 	return db.Schedule{}, nil
 }
+func (scheduler *chatTestScheduler) RunInstantOnce(ctx context.Context, chat int64, thread int, title, _ string) (db.Schedule, error) {
+	return scheduler.RunInstant(ctx, chat, thread, title)
+}
+func (scheduler *chatTestScheduler) RunParallelInstant(ctx context.Context, chat int64, thread int, title, _ string) (db.Schedule, error) {
+	return scheduler.RunInstant(ctx, chat, thread, title)
+}
+func (scheduler *chatTestScheduler) ReplaceInstant(ctx context.Context, ref db.QueueRunReference, _ int64, _, title string) (db.Schedule, error) {
+	return scheduler.RunInstant(ctx, ref.ChatID, 0, title)
+}
+
 func (scheduler *chatTestScheduler) instantCalls() []instantCall {
 	scheduler.mu.Lock()
 	defer scheduler.mu.Unlock()

@@ -253,8 +253,8 @@ func TestAccessLabelMigrationPreservesRolesPermissionsAndBootstrap(t *testing.T)
 	if admin, err := service.Admin(ctx, 20); err != nil || admin != (access.Admin{ID: 20}) {
 		t.Fatalf("existing admin default label=%+v err=%v", admin, err)
 	}
-	retained := slices.DeleteFunc(access.AllPermissions(), func(permission access.Permission) bool {
-		return permission == access.EditSchedule || permission == access.CancelQueueOpening
+	retained := slices.DeleteFunc(access.LegacyBootstrapPermissions(), func(permission access.Permission) bool {
+		return permission == access.EditSchedule
 	})
 	assertAccessPermissions(t, service, 20, retained)
 	if err := service.SetAdminLabel(ctx, 10, 20, "Before rollback"); err != nil {

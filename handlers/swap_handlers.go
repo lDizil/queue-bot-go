@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"queuebot/db"
-	"queuebot/queue"
 	"strconv"
 	"strings"
 	"time"
+
+	"queuebot/db"
+	"queuebot/queue"
+	u "queuebot/utils"
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -24,100 +26,95 @@ const (
 )
 
 func (h *BotHandler) SwapRequest(ctx context.Context, b *bot.Bot, update *models.Update) {
-	if update == nil || update.Message == nil {
+	if update == nil || update.Message == nil || update.Message.From == nil || h.queues == nil {
 		return
 	}
-
 	message := update.Message
-	chatID := message.Chat.ID
-	threadID := message.MessageThreadID
-	requesterUserID := message.From.ID
-	requesterUsername := message.From.Username
-
-	scheduleID, targetPosition, err := h.resolveSwapCommand(ctx, message.Text, chatID, threadID)
+	position, err := swapTargetPosition(message.Text)
 	if err != nil {
-		h.sendSwapInfoMessage(ctx, b, chatID, threadID, err.Error())
+		h.sendSwapInfoMessage(ctx, b, message.Chat.ID, message.MessageThreadID, err.Error())
 		return
 	}
-
-	if !h.IsQueueOpen(scheduleID) {
-		h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Очередь сейчас закрыта, обмен местами недоступен")
+	snapshots, err := h.queues.TopicQueues(ctx, message.Chat.ID, message.MessageThreadID)
+	if err != nil {
+		h.sendSwapInfoMessage(ctx, b, message.Chat.ID, message.MessageThreadID, queue.ErrorText(err))
 		return
 	}
+	var open []queue.Snapshot
+	for _, snapshot := range snapshots {
+		if snapshot.Status == u.QueueOpen {
+			open = append(open, snapshot)
+		}
+	}
+	if len(open) == 0 {
+		h.sendSwapInfoMessage(ctx, b, message.Chat.ID, message.MessageThreadID, "В этой теме сейчас нет активной очереди")
+		return
+	}
+	if len(open) > 1 {
+		h.openQueueChoice(ctx, b, update, queueChoiceSwap, message.Chat.ID, "", position, open)
+		return
+	}
+	if err := h.requestQueueSwap(ctx, b, message, open[0].Schedule, position); err != nil {
+		h.sendSwapInfoMessage(ctx, b, message.Chat.ID, message.MessageThreadID, err.Error())
+	}
+}
 
+func (h *BotHandler) requestQueueSwap(ctx context.Context, b *bot.Bot, message *models.Message, schedule db.Schedule, targetPosition int) error {
+	var (
+		chatID            = message.Chat.ID
+		threadID          = message.MessageThreadID
+		requesterUserID   = message.From.ID
+		requesterUsername = message.From.Username
+		scheduleID        = schedule.ID
+	)
+	if targetPosition > schedule.ActiveCapacity {
+		return fmt.Errorf("Место %d вне диапазона очереди", targetPosition)
+	}
+	if schedule.QueueMesID == nil {
+		return errors.New("Очередь уже закрыта")
+	}
+	if _, err := h.queues.Active(ctx, queue.Reference{ScheduleID: scheduleID, ChatID: schedule.ChatID, MessageID: *schedule.QueueMesID}); err != nil {
+		return errors.New(queue.ErrorText(err))
+	}
 	requesterEntry, err := h.db.GetQueueEntryByUser(ctx, requesterUserID, scheduleID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Вы не стоите в этой очереди, обмен невозможен")
-			return
+			return errors.New("Вы не стоите в этой очереди, обмен невозможен")
 		}
-
 		log.Printf("[swap] ошибка поиска места инициатора (очередь=%d, пользователь=%s). %v", scheduleID, queueUserTag(requesterUsername, requesterUserID), err)
-		h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Не удалось проверить место инициатора, попробуйте позже")
-		return
+		return errors.New("Не удалось проверить место инициатора, попробуйте позже")
 	}
-
 	targetEntry, err := h.db.GetQueueEntryByPosition(ctx, targetPosition, scheduleID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Указанное место сейчас свободно, обмен возможен только с занятым местом")
-			return
+			return errors.New("Указанное место сейчас свободно, обмен возможен только с занятым местом")
 		}
-
 		log.Printf("[swap] ошибка поиска участника по позиции (очередь=%d, позиция=%d, пользователь=%s). %v", scheduleID, targetPosition, queueUserTag(requesterUsername, requesterUserID), err)
-		h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Не удалось проверить целевое место, попробуйте позже")
-		return
+		return errors.New("Не удалось проверить целевое место, попробуйте позже")
 	}
-
 	if targetEntry.UserID == requesterUserID {
-		h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Это ваше текущее место, обмен не требуется")
-		return
+		return errors.New("Это ваше текущее место, обмен не требуется")
 	}
-
-	schedule, err := h.db.GetScheduleEntry(ctx, scheduleID)
-	if err != nil {
-		log.Printf("[swap] ошибка получения записи расписания (очередь=%d, пользователь=%s). %v", scheduleID, queueUserTag(requesterUsername, requesterUserID), err)
-		h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Не удалось найти тему очереди, попробуйте позже")
-		return
-	}
-
 	requestID, err := h.nextSwapRequestID()
-	if schedule.QueueMesID == nil {
-		h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Очередь уже закрыта")
-		return
-	}
 	if err != nil {
 		log.Printf("create swap ID: %v", err)
-		return
+		return errors.New("Не удалось сохранить запрос на обмен, попробуйте позже")
 	}
 	text := fmt.Sprintf(
 		"Запрос на обмен местами\n\nПользователь %s (место %d) хочет обменяться с %s (место %d).\n\n%s, подтвердите обмен.",
-		swapUserLabel(requesterEntry.Username, requesterEntry.DisplayName),
-		requesterEntry.Position,
-		swapUserLabel(targetEntry.Username, targetEntry.DisplayName),
-		targetEntry.Position,
+		swapUserLabel(requesterEntry.Username, requesterEntry.DisplayName), requesterEntry.Position,
+		swapUserLabel(targetEntry.Username, targetEntry.DisplayName), targetEntry.Position,
 		swapUserLabel(targetEntry.Username, targetEntry.DisplayName),
 	)
-
-	markup := &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
-		{
-			{Text: "Да", CallbackData: fmt.Sprintf("SwapConfirm:%s", requestID)},
-			{Text: "Нет", CallbackData: fmt.Sprintf("SwapReject:%s", requestID)},
-		},
-	}}
-
-	sent, err := b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID:          chatID,
-		MessageThreadID: threadID,
-		Text:            text,
-		ReplyMarkup:     markup,
-	})
+	markup := &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{
+		{Text: "Да", CallbackData: fmt.Sprintf("SwapConfirm:%s", requestID)},
+		{Text: "Нет", CallbackData: fmt.Sprintf("SwapReject:%s", requestID)},
+	}}}
+	sent, err := b.SendMessage(ctx, &bot.SendMessageParams{ChatID: chatID, MessageThreadID: threadID, Text: text, ReplyMarkup: markup})
 	if err != nil {
 		log.Printf("[swap] ошибка отправки запроса на подтверждение (очередь=%d, пользователь=%s). %v", scheduleID, queueUserTag(requesterUsername, requesterUserID), err)
-		h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Не удалось отправить запрос на подтверждение")
-		return
+		return errors.New("Не удалось отправить запрос на подтверждение")
 	}
-
 	req := swapRequest{
 		ID:                   requestID,
 		ScheduleID:           scheduleID,
@@ -139,15 +136,13 @@ func (h *BotHandler) SwapRequest(ctx context.Context, b *bot.Bot, update *models
 	}
 	if err := h.registerSwapCleanup(ctx, b, req); err != nil {
 		log.Printf("[swap] ошибка сохранения удаления запроса (request=%s). %v", requestID, err)
-		h.sendSwapInfoMessage(ctx, b, chatID, threadID, "Не удалось сохранить запрос на обмен, попробуйте позже")
-		return
+		return errors.New("Не удалось сохранить запрос на обмен, попробуйте позже")
 	}
-
 	h.swapMu.Lock()
 	h.pendingSwaps[requestID] = req
 	h.swapMu.Unlock()
-
 	go h.expireSwapRequest(requestID)
+	return nil
 }
 
 func (h *BotHandler) SwapConfirm(ctx context.Context, b *bot.Bot, update *models.Update) {
@@ -274,40 +269,16 @@ func (h *BotHandler) SwapReject(ctx context.Context, b *bot.Bot, update *models.
 	})
 }
 
-func (h *BotHandler) resolveSwapCommand(ctx context.Context, rawText string, chatID int64, threadID int) (int, int, error) {
+func swapTargetPosition(rawText string) (int, error) {
 	parts := strings.Fields(strings.TrimSpace(rawText))
 	if len(parts) != 2 {
-		return 0, 0, errors.New("Формат: /swap <место>")
+		return 0, errors.New("Формат: /swap <место>")
 	}
-
-	parsePositiveInt := func(raw string) (int, error) {
-		value, err := strconv.Atoi(raw)
-		if err != nil || value <= 0 {
-			return 0, errors.New("ожидалось положительное число")
-		}
-		return value, nil
+	position, err := strconv.Atoi(parts[1])
+	if err != nil || position <= 0 {
+		return 0, errors.New("Неверный формат места. Пример: /swap 5")
 	}
-
-	targetPosition, err := parsePositiveInt(parts[1])
-	if err != nil {
-		return 0, 0, errors.New("Неверный формат места. Пример: /swap 5")
-	}
-
-	schedule, err := h.queues.ActiveTopic(ctx, chatID, threadID)
-	if err != nil {
-		switch {
-		case errors.Is(err, db.ErrActiveQueueNotFound):
-			return 0, 0, errors.New("В этой теме сейчас нет активной очереди")
-		default:
-			log.Printf("[swap] ошибка поиска активной очереди по теме %d. %v", threadID, err)
-			return 0, 0, errors.New("Не удалось определить очередь по теме, попробуйте позже")
-		}
-	}
-	if targetPosition > schedule.ActiveCapacity {
-		return 0, 0, fmt.Errorf("Место %d вне диапазона очереди", targetPosition)
-	}
-
-	return schedule.ID, targetPosition, nil
+	return position, nil
 }
 
 func (h *BotHandler) parseSwapRequestID(data string) (string, error) {

@@ -87,6 +87,9 @@ func (h *BotHandler) RegisterHandlers(b *bot.Bot, username string) {
 	editHandler := func(next bot.HandlerFunc) bot.HandlerFunc { return h.SerializeEdit(h.requireEditor(next)) }
 	configHandler := func(next bot.HandlerFunc) bot.HandlerFunc { return h.requireDeveloper(true, h.SerializeEdit(next)) }
 	moderationHandler := func(next bot.HandlerFunc) bot.HandlerFunc {
+		return h.SerializeEdit(h.requireQueueManagement(next))
+	}
+	participantHandler := func(next bot.HandlerFunc) bot.HandlerFunc {
 		return h.SerializeEdit(h.requirePermission(access.RemoveParticipants, true, next))
 	}
 	registerCommand := func(name string, handler bot.HandlerFunc) {
@@ -114,6 +117,7 @@ func (h *BotHandler) RegisterHandlers(b *bot.Bot, username string) {
 	registerCallback("CompleteSelf:", h.CompleteQueue)
 	registerCallback("CompleteSlot:", h.CompleteQueue)
 	registerCallback("SendQueueAgain:", h.requirePermission(access.ManageQueueMessages, false, h.SendQueueAgain))
+	registerCallback("QueueChoice:", h.QueueChoiceCallback)
 	registerCallback("CancelOpening", h.requirePermission(access.CancelQueueOpening, true, h.CancelOpening))
 	registerCallback("SwapConfirm:", h.SwapConfirm)
 	registerCallback("SwapReject:", h.SwapReject)
@@ -145,12 +149,14 @@ func (h *BotHandler) RegisterHandlers(b *bot.Bot, username string) {
 	registerCallback("RolesMenu", configHandler(h.rolesHandler))
 	registerCallback("Role", configHandler(h.rolesHandler))
 	registerCallback("ManageQueue", moderationHandler(h.ManageQueue))
+	registerCallback("ModerationFinish:", moderationHandler(h.FinishModerationQueue))
+	registerCallback("ModerationFinishConfirm:", moderationHandler(h.ConfirmFinishModerationQueue))
 	registerCallback("ModerationSelect:", moderationHandler(h.SelectModerationQueue))
-	registerCallback("ModerationRemove:", moderationHandler(h.RemoveParticipant))
-	registerCallback("ModerationMode:", moderationHandler(h.SetModerationMode))
-	registerCallback("ModerationBlockPage:", moderationHandler(h.ModerationBlocksPage))
-	registerCallback("ModerationBlocks", moderationHandler(h.ModerationBlocks))
-	registerCallback("ModerationUnblock:", moderationHandler(h.UnblockParticipant))
+	registerCallback("ModerationRemove:", participantHandler(h.RemoveParticipant))
+	registerCallback("ModerationMode:", participantHandler(h.SetModerationMode))
+	registerCallback("ModerationBlockPage:", participantHandler(h.ModerationBlocksPage))
+	registerCallback("ModerationBlocks", participantHandler(h.ModerationBlocks))
+	registerCallback("ModerationUnblock:", participantHandler(h.UnblockParticipant))
 	registerCallback("ModerationParticipants", moderationHandler(h.ModerationParticipants))
 	registerCallback("ModerationBack", moderationHandler(h.ModerationBack))
 	registerCallback("ModerationPage:", moderationHandler(h.ModerationPage))

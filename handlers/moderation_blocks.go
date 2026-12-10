@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"queuebot/access"
 	"queuebot/db"
 	"queuebot/queue"
 
@@ -16,7 +17,7 @@ import (
 
 func (h *BotHandler) SetModerationMode(ctx context.Context, b *bot.Bot, update *models.Update) {
 	session, ok := h.moderationSession(ctx, update)
-	if !ok || !session.moderationSelected || session.moderationBlocks {
+	if !ok || !session.moderationSelected || session.moderationBlocks || session.moderationFinishPending || !h.allowed(ctx, updateUserID(update), access.RemoveParticipants) {
 		return
 	}
 	query := update.CallbackQuery
@@ -35,7 +36,7 @@ func (h *BotHandler) SetModerationMode(ctx context.Context, b *bot.Bot, update *
 	h.stateMu.Lock()
 	h.userState[query.From.ID] = session
 	h.stateMu.Unlock()
-	text, markup := h.moderationParticipants(ctx, snapshot, session)
+	text, markup := h.moderationParticipants(ctx, snapshot, session, query.From.ID)
 	_ = h.editMenu(ctx, b, query.From.ID, text, markup)
 	h.answer(ctx, b, query, "")
 }
@@ -62,9 +63,10 @@ func moderationDuration(duration time.Duration) string {
 
 func (h *BotHandler) ModerationBlocks(ctx context.Context, b *bot.Bot, update *models.Update) {
 	session, ok := h.moderationSession(ctx, update)
-	if !ok || !session.moderationSelected {
+	if !ok || !session.moderationSelected || !h.allowed(ctx, updateUserID(update), access.RemoveParticipants) {
 		return
 	}
+	session.moderationFinishPending = false
 	session.moderationBlocksPage = 0
 	h.showModerationBlocks(ctx, b, update, session)
 }
@@ -96,7 +98,7 @@ func moderationBlockList(header string, blocks []db.QueueBlock, session *userSta
 	pages := max(1, (len(blocks)+pageSize-1)/pageSize)
 	session.moderationBlocksPage = max(0, min(session.moderationBlocksPage, pages-1))
 	session.moderationBlockIDs = nil
-	text := header + "\n\nВременные блокировки в выбранной очереди. Нажмите на участника, чтобы разрешить повторную запись."
+	text := header + "\n\nЗаблокированные пользователи в выбранной очереди. Нажмите на участника, чтобы разрешить повторную запись."
 	if len(blocks) == 0 {
 		text += "\n\nДействующих блокировок нет."
 	}
@@ -134,7 +136,7 @@ func moderationBlockList(header string, blocks []db.QueueBlock, session *userSta
 
 func (h *BotHandler) ModerationBlocksPage(ctx context.Context, b *bot.Bot, update *models.Update) {
 	session, ok := h.moderationSession(ctx, update)
-	if !ok || !session.moderationSelected || !session.moderationBlocks {
+	if !ok || !session.moderationSelected || !session.moderationBlocks || !h.allowed(ctx, updateUserID(update), access.RemoveParticipants) {
 		return
 	}
 	page, err := strconv.Atoi(strings.TrimPrefix(update.CallbackQuery.Data, "ModerationBlockPage:"))
@@ -158,19 +160,20 @@ func (h *BotHandler) ModerationParticipants(ctx context.Context, b *bot.Bot, upd
 		return
 	}
 	session.moderationBlocks = false
+	session.moderationFinishPending = false
 	session.moderationBlockIDs = nil
 	session.enteredAt = time.Now()
 	h.stateMu.Lock()
 	h.userState[query.From.ID] = session
 	h.stateMu.Unlock()
-	text, markup := h.moderationParticipants(ctx, snapshot, session)
+	text, markup := h.moderationParticipants(ctx, snapshot, session, query.From.ID)
 	_ = h.editMenu(ctx, b, query.From.ID, text, markup)
 	h.answer(ctx, b, query, "")
 }
 
 func (h *BotHandler) UnblockParticipant(ctx context.Context, b *bot.Bot, update *models.Update) {
 	session, ok := h.moderationSession(ctx, update)
-	if !ok || !session.moderationSelected || !session.moderationBlocks {
+	if !ok || !session.moderationSelected || !session.moderationBlocks || !h.allowed(ctx, updateUserID(update), access.RemoveParticipants) {
 		return
 	}
 	query := update.CallbackQuery

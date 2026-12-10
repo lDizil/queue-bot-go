@@ -55,7 +55,7 @@ func (h *BotHandler) sendMenu(ctx context.Context, b *bot.Bot, update *models.Up
 		return nil, fmt.Errorf("menu generation: %w", err)
 	}
 	generation := hex.EncodeToString(random[:])
-	private := source.Chat.ID < 0 && (kind == "config" || kind == "moderation")
+	private := source.Chat.ID < 0 && (kind == "config" || kind == "moderation" || kind == "queue-choice")
 	var privateMarkup *models.InlineKeyboardMarkup
 	params := &bot.SendMessageParams{ChatID: source.Chat.ID, MessageThreadID: source.MessageThreadID, Text: text, ReplyMarkup: markup}
 	if private {
@@ -169,6 +169,9 @@ func sameMenuTransport(a, b db.MenuCleanup) bool {
 }
 
 func (h *BotHandler) privateMenuNoticeLocked(ctx context.Context, b *bot.Bot, source *models.Message, kind string) {
+	if kind == "queue-choice" {
+		return
+	}
 	command := "/edit_config"
 	if kind == "moderation" {
 		command = "/manage_queue"

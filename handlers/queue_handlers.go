@@ -21,8 +21,15 @@ var _ queue.Messenger = (*BotHandler)(nil)
 var _ queue.LegacyMessenger = (*BotHandler)(nil)
 
 func (h *BotHandler) RunOneShotQueue(ctx context.Context, b *bot.Bot, update *models.Update) {
+	if update == nil || update.Message == nil || update.Message.From == nil || h.scheduler == nil {
+		return
+	}
 	msg := update.Message
-	title := strings.TrimSpace(strings.TrimPrefix(msg.Text, strings.Fields(msg.Text)[0]))
+	parts := strings.Fields(msg.Text)
+	if len(parts) == 0 {
+		return
+	}
+	title := strings.TrimSpace(strings.TrimPrefix(msg.Text, parts[0]))
 	target, err := h.commandTarget(ctx, msg.Chat.ID)
 	if err != nil {
 		h.sendSwapInfoMessage(ctx, b, msg.Chat.ID, msg.MessageThreadID, "Не удалось определить чат. Выберите основной через /edit_schedule или выполните команду в нужной группе")
@@ -32,17 +39,49 @@ func (h *BotHandler) RunOneShotQueue(ctx context.Context, b *bot.Bot, update *mo
 		h.sendSwapInfoMessage(ctx, b, msg.Chat.ID, msg.MessageThreadID, "Заголовок должен быть не длиннее 200 символов")
 		return
 	}
-	schedule, err := h.scheduler.RunInstant(ctx, target, msg.MessageThreadID, title)
+	if h.queues != nil {
+		snapshots, err := h.queues.TopicQueues(ctx, target, msg.MessageThreadID)
+		if err != nil {
+			h.sendSwapInfoMessage(ctx, b, msg.Chat.ID, msg.MessageThreadID, queue.ErrorText(err))
+			return
+		}
+		if len(snapshots) > 0 {
+			h.openQueueChoice(ctx, b, update, queueChoiceOneShot, target, title, 0, snapshots)
+			return
+		}
+	}
+	requestID, err := h.commandQueueRequestID(msg)
+	if err != nil {
+		return
+	}
+	schedule, err := h.scheduler.RunInstantOnce(ctx, target, msg.MessageThreadID, title, requestID)
+	if errors.Is(err, db.ErrTopicBusy) && h.queues != nil {
+		snapshots, listErr := h.queues.TopicQueues(ctx, target, msg.MessageThreadID)
+		if listErr == nil && len(snapshots) > 0 {
+			h.openQueueChoice(ctx, b, update, queueChoiceOneShot, target, title, 0, snapshots)
+			return
+		}
+	}
 	if err != nil {
 		h.sendSwapInfoMessage(ctx, b, msg.Chat.ID, msg.MessageThreadID, queue.ErrorText(err))
 		return
 	}
+	h.announceOneShotOpening(ctx, msg, schedule)
+}
+
+func (h *BotHandler) commandQueueRequestID(message *models.Message) (string, error) {
+	if message.ID > 0 {
+		return fmt.Sprintf("one-shot:%d:%d:%d", message.Chat.ID, message.ID, message.From.ID), nil
+	}
+	return h.nextSwapRequestID()
+}
+
+func (h *BotHandler) announceOneShotOpening(ctx context.Context, source *models.Message, schedule db.Schedule) {
 	if h.queues == nil || schedule.ActiveOpensAt == nil {
-		h.sendSwapInfoMessage(ctx, b, msg.Chat.ID, msg.MessageThreadID, fmt.Sprintf("Одноразовая очередь откроется через %s.", configDuration(h.settings.Values().OneShotDelay)))
 		return
 	}
 	ref := queue.RunReference{ScheduleID: schedule.ID, ChatID: schedule.ChatID, OpensAt: *schedule.ActiveOpensAt}
-	destination := queue.OpeningTarget{ChatID: msg.Chat.ID, ThreadID: msg.MessageThreadID}
+	destination := queue.OpeningTarget{ChatID: source.Chat.ID, ThreadID: source.MessageThreadID}
 	text := "Очередь откроется " + schedule.ActiveOpensAt.In(u.Moscow()).Format("02.01 в 15:04") + " МСК."
 	if err := h.queues.AnnounceOpening(ctx, ref, destination, text); err != nil {
 		log.Printf("announce manual queue opening: schedule=%d: %v", schedule.ID, err)
@@ -148,7 +187,7 @@ func (h *BotHandler) renderQueue(snapshot queue.Snapshot) (string, *models.Inlin
 		[]models.InlineKeyboardButton{{Text: "Занять ближайшее свободное место", CallbackData: fmt.Sprintf("JoinFirstFreeslot:%d", schedule.ID)}},
 		[]models.InlineKeyboardButton{{Text: "Сдал", CallbackData: fmt.Sprintf("CompleteSelf:%d", schedule.ID)}, {Text: "Выйти из очереди", CallbackData: fmt.Sprintf("LeaveFromQueue:%d", schedule.ID)}},
 		[]models.InlineKeyboardButton{{Text: "Отправить очередь повторно", CallbackData: fmt.Sprintf("SendQueueAgain:%d", schedule.ID)}},
-		[]models.InlineKeyboardButton{{Text: "Управление участниками", CallbackData: fmt.Sprintf("ManageQueue:%d", schedule.ID)}})
+		[]models.InlineKeyboardButton{{Text: "Управление очередью", CallbackData: fmt.Sprintf("ManageQueue:%d", schedule.ID)}})
 	switch snapshot.Status {
 	case u.QueueOpen:
 		builder.WriteString("\n\n🟢 Очередь открыта 🟢")
@@ -214,13 +253,29 @@ func (h *BotHandler) EditQueue(ctx context.Context, snapshot queue.Snapshot, mes
 }
 
 func (h *BotHandler) RecoverQueue(ctx context.Context, b *bot.Bot, update *models.Update) {
+	if update == nil || update.Message == nil || update.Message.From == nil || h.queues == nil {
+		return
+	}
 	message := update.Message
 	target, err := h.commandTarget(ctx, message.Chat.ID)
 	if err != nil {
 		h.sendSwapInfoMessage(ctx, b, message.Chat.ID, message.MessageThreadID, "Основной чат не выбран. Выберите его через /edit_schedule")
 		return
 	}
-	if err := h.queues.RecoverTopic(ctx, target, message.MessageThreadID); err != nil {
+	snapshots, err := h.queues.TopicQueues(ctx, target, message.MessageThreadID)
+	if err != nil {
+		h.sendSwapInfoMessage(ctx, b, message.Chat.ID, message.MessageThreadID, queue.ErrorText(err))
+		return
+	}
+	if len(snapshots) == 0 {
+		h.sendSwapInfoMessage(ctx, b, message.Chat.ID, message.MessageThreadID, queue.ErrorText(db.ErrActiveQueueNotFound))
+		return
+	}
+	if len(snapshots) > 1 {
+		h.openQueueChoice(ctx, b, update, queueChoiceRecover, target, "", 0, snapshots)
+		return
+	}
+	if err := h.queues.RecoverRun(ctx, queueRunReference(snapshots[0].Schedule)); err != nil {
 		h.sendSwapInfoMessage(ctx, b, message.Chat.ID, message.MessageThreadID, queue.ErrorText(err))
 		return
 	}

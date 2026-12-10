@@ -18,7 +18,7 @@ var (
 const scheduleColumns = `id, chat_id, title, day_of_week, week_type, start_time, end_time,
  thread_id, thread_description, queue_message_id, notified_5min, notified_1min,
  notified_open, is_temporary, active_opens_at, active_closes_at, active_thread_id,
- active_capacity, active_columns`
+ active_capacity, active_columns, active_parallel`
 
 type rowScanner interface{ Scan(...any) error }
 
@@ -27,7 +27,7 @@ func scanSchedule(row rowScanner) (Schedule, error) {
 	err := row.Scan(&s.ID, &s.ChatID, &s.Title, &s.DayOfWeek, &s.WeekType, &s.StartTime,
 		&s.EndTime, &s.ThreadID, &s.ThreadDescription, &s.QueueMesID, &s.Notified5min,
 		&s.Notified1min, &s.NotifiedOpen, &s.IsTemporary, &s.ActiveOpensAt,
-		&s.ActiveClosesAt, &s.ActiveThreadID, &s.ActiveCapacity, &s.ActiveColumns)
+		&s.ActiveClosesAt, &s.ActiveThreadID, &s.ActiveCapacity, &s.ActiveColumns, &s.ActiveParallel)
 	return s, err
 }
 
@@ -68,6 +68,10 @@ func (db *DBRepository) GetActiveScheduleByTopic(ctx context.Context, chatID int
 	schedules, err := db.listSchedules(ctx,
 		" WHERE chat_id = $1 AND COALESCE(active_thread_id, thread_id) = $2 AND (active_opens_at IS NOT NULL OR queue_message_id IS NOT NULL) LIMIT 2", chatID, threadID)
 	return singleActiveSchedule(schedules, err)
+}
+
+func (db *DBRepository) ListActiveSchedulesByTopic(ctx context.Context, chatID int64, threadID int) ([]Schedule, error) {
+	return db.listSchedules(ctx, " WHERE chat_id = $1 AND COALESCE(active_thread_id, thread_id) = $2 AND (active_opens_at IS NOT NULL OR queue_message_id IS NOT NULL) ORDER BY active_opens_at NULLS FIRST, id", chatID, threadID)
 }
 
 func singleActiveSchedule(schedules []Schedule, err error) (Schedule, error) {
@@ -197,7 +201,17 @@ func (db *DBRepository) setQueueRun(ctx context.Context, scheduleID int, opensAt
 	if err := lockTopic(ctx, tx, schedule.ChatID, schedule.ThreadID); err != nil {
 		return Schedule{}, err
 	}
-	if err := topicAvailable(ctx, tx, schedule.ChatID, schedule.ThreadID, scheduleID); err != nil {
+	if legacy {
+		var conflicting bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schedules WHERE chat_id=$1
+ AND COALESCE(active_thread_id, thread_id)=$2 AND id<>$3 AND NOT active_parallel
+ AND (active_opens_at IS NOT NULL OR queue_message_id IS NOT NULL))`, schedule.ChatID, schedule.ThreadID, scheduleID).Scan(&conflicting); err != nil {
+			return Schedule{}, err
+		}
+		if conflicting {
+			return Schedule{}, ErrTopicBusy
+		}
+	} else if err := topicAvailable(ctx, tx, schedule.ChatID, schedule.ThreadID, scheduleID); err != nil {
 		return Schedule{}, err
 	}
 	if scheduled {
@@ -270,7 +284,7 @@ func finishQueueRun(ctx context.Context, tx pgx.Tx, scheduleID int) error {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE schedules SET active_opens_at = NULL, active_closes_at = NULL,
-  active_thread_id = NULL, active_capacity = 0, active_columns = 0, queue_message_id = NULL,
+  active_thread_id = NULL, active_capacity = 0, active_columns = 0, active_parallel = false, queue_message_id = NULL,
   notified_5min = false, notified_1min = false, notified_open = false WHERE id = $1`, scheduleID); err != nil {
 		return err
 	}
