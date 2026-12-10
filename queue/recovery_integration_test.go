@@ -156,6 +156,61 @@ func TestServicePublicationReadbackKeepsCommittedMessage(t *testing.T) {
 	}
 }
 
+func TestServiceRepostRetriesRetirementAfterSuccessfulPublication(t *testing.T) {
+	t.Parallel()
+	fixture := newServiceFixture(t)
+	ref := fixture.openQueue(t, -100, 7)
+	alice := fixture.join(t, ref, 101, 1)
+	fixture.service.Stop()
+	messenger := &retireFailureMessenger{Messenger: fixture.messenger}
+	service := queue.NewService(fixture.ctx, fixture.observed, fixture.settings, messenger)
+	t.Cleanup(service.Stop)
+
+	if err := service.Repost(fixture.ctx, ref); err != nil {
+		t.Fatalf("old message cleanup changed the successful repost outcome: %v", err)
+	}
+	current, err := service.ActiveTopic(fixture.ctx, ref.ChatID, 7)
+	if err != nil || current.QueueMesID == nil || *current.QueueMesID == ref.MessageID {
+		t.Fatalf("replacement message was not made current: %+v err=%v", current, err)
+	}
+	if _, err := service.Active(fixture.ctx, ref); !errors.Is(err, queue.ErrStale) {
+		t.Fatalf("old keyboard remained active during cleanup retry: %v", err)
+	}
+	retired := fixture.messenger.await(t, func(event delivery) bool { return event.Kind == "retire" })
+	if retired.ChatID != ref.ChatID || retired.MessageID != ref.MessageID {
+		t.Fatalf("cleanup retry retired another message: %+v", retired)
+	}
+	entries := fixture.entries(t, ref.ScheduleID)
+	if len(entries) != 1 || entries[0].ID != alice.ID || entries[0].Position != 1 {
+		t.Fatalf("cleanup retry changed the queue: %+v", entries)
+	}
+	var sends int
+	for _, event := range fixture.messenger.history() {
+		if event.Kind == "send" {
+			sends++
+		}
+	}
+	if sends != 2 {
+		t.Fatalf("cleanup retry republished the queue: sends=%d", sends)
+	}
+}
+
+type retireFailureMessenger struct {
+	queue.Messenger
+	once sync.Once
+}
+
+var _ queue.Messenger = (*retireFailureMessenger)(nil)
+
+func (messenger *retireFailureMessenger) RetireQueue(ctx context.Context, chatID int64, messageID int) error {
+	var fail bool
+	messenger.once.Do(func() { fail = true })
+	if fail {
+		return errors.New("old message cleanup is temporarily unavailable")
+	}
+	return messenger.Messenger.RetireQueue(ctx, chatID, messageID)
+}
+
 func TestServiceUnresolvedPublicationWaitsForReadbackBeforeSendingAgain(t *testing.T) {
 	t.Parallel()
 	fixture := newServiceFixture(t)
@@ -511,6 +566,10 @@ func (store *uncertainStore) SwapQueueEntries(ctx context.Context, scheduleID, r
 
 func (store *uncertainStore) SetQueueMessageID(ctx context.Context, scheduleID, messageID int) error {
 	return store.write("publish", func() error { return store.DBRepository.SetQueueMessageID(ctx, scheduleID, messageID) })
+}
+
+func (store *uncertainStore) CancelPendingQueueRun(ctx context.Context, id int, opensAt, closesAt time.Time) error {
+	return store.write("finish", func() error { return store.DBRepository.CancelPendingQueueRun(ctx, id, opensAt, closesAt) })
 }
 
 func (store *uncertainStore) FinishQueueRun(ctx context.Context, scheduleID int) error {

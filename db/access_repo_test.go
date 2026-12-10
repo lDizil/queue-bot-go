@@ -16,7 +16,7 @@ import (
 )
 
 func TestAccessBootstrapPreservesRoleRemovalAndRevokedPermissionsAfterRestart(t *testing.T) {
-	repo, _ := newChatTestRepository(t, 12)
+	repo, _ := newChatTestRepository(t, 14)
 	ctx := t.Context()
 	service := access.NewService(repo, 10)
 	if err := service.Initialize(ctx, []int64{20, 10, 30, 20}); err != nil {
@@ -25,8 +25,18 @@ func TestAccessBootstrapPreservesRoleRemovalAndRevokedPermissionsAfterRestart(t 
 	if stored, err := repo.ListAdmins(ctx); err != nil || !reflect.DeepEqual(stored, []access.Admin{{ID: 20}, {ID: 30}}) {
 		t.Fatalf("developer entered mutable role storage: admins=%v err=%v", stored, err)
 	}
-	for _, id := range []int64{10, 20, 30} {
-		assertAccessPermissions(t, service, id, access.AllPermissions())
+	assertAccessPermissions(t, service, 10, access.AllPermissions())
+	for _, id := range []int64{20, 30} {
+		assertAccessPermissions(t, service, id, access.LegacyBootstrapPermissions())
+	}
+	if err := service.SetPermission(ctx, 10, 30, access.CancelQueueOpening, true); err != nil {
+		t.Fatal(err)
+	}
+	if allowed, err := service.Allowed(ctx, 30, access.CancelQueueOpening); err != nil || !allowed {
+		t.Fatalf("explicit cancellation grant failed: allowed=%t err=%v", allowed, err)
+	}
+	if err := service.SetPermission(ctx, 10, 30, access.CancelQueueOpening, false); err != nil {
+		t.Fatal(err)
 	}
 	if err := service.RemoveAdmin(ctx, 10, 20); err != nil {
 		t.Fatal(err)
@@ -41,7 +51,7 @@ func TestAccessBootstrapPreservesRoleRemovalAndRevokedPermissionsAfterRestart(t 
 	if ids, err := restarted.ListAdmins(ctx); err != nil || !reflect.DeepEqual(ids, []access.Admin{{ID: 10}, {ID: 30}}) {
 		t.Fatalf("restart restored obsolete environment roles: admins=%v err=%v", ids, err)
 	}
-	retained := slices.DeleteFunc(access.AllPermissions(), func(permission access.Permission) bool { return permission == access.EditSchedule })
+	retained := slices.DeleteFunc(access.LegacyBootstrapPermissions(), func(permission access.Permission) bool { return permission == access.EditSchedule })
 	assertAccessPermissions(t, restarted, 30, retained)
 	if err := restarted.AddAdmin(ctx, 10, 20); err != nil {
 		t.Fatal(err)
@@ -54,7 +64,7 @@ func TestAccessBootstrapPreservesRoleRemovalAndRevokedPermissionsAfterRestart(t 
 }
 
 func TestAccessAdminPermissionLifecycleAndWriterProtection(t *testing.T) {
-	repo, _ := newChatTestRepository(t, 12)
+	repo, _ := newChatTestRepository(t, 14)
 	ctx := t.Context()
 	service := access.NewService(repo, 10)
 	if err := service.Initialize(ctx, nil); err != nil {
@@ -117,7 +127,7 @@ func TestAccessAdminPermissionLifecycleAndWriterProtection(t *testing.T) {
 }
 
 func TestAccessConcurrentBootstrapImportsOneCompleteLegacySet(t *testing.T) {
-	repo, _ := newChatTestRepository(t, 12)
+	repo, _ := newChatTestRepository(t, 14)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	var (
@@ -148,7 +158,7 @@ func TestAccessConcurrentBootstrapImportsOneCompleteLegacySet(t *testing.T) {
 	}
 	service := access.NewService(repo, 10)
 	for _, admin := range ids {
-		assertAccessPermissions(t, service, admin.ID, access.AllPermissions())
+		assertAccessPermissions(t, service, admin.ID, access.LegacyBootstrapPermissions())
 	}
 	var markerCount int
 	if err := repo.pool.QueryRow(ctx, "SELECT count(*) FROM access_bootstrap").Scan(&markerCount); err != nil || markerCount != 1 {
@@ -157,7 +167,7 @@ func TestAccessConcurrentBootstrapImportsOneCompleteLegacySet(t *testing.T) {
 }
 
 func TestAccessFailedBootstrapRollsBackMarkerAndRoles(t *testing.T) {
-	repo, _ := newChatTestRepository(t, 12)
+	repo, _ := newChatTestRepository(t, 14)
 	ctx := t.Context()
 	var constraint *pgconn.PgError
 	if err := repo.BootstrapAdmins(ctx, []int64{20, -1}); !errors.As(err, &constraint) || constraint.Code != "23514" {
@@ -173,11 +183,11 @@ func TestAccessFailedBootstrapRollsBackMarkerAndRoles(t *testing.T) {
 	if ids, err := repo.ListAdmins(ctx); err != nil || !reflect.DeepEqual(ids, []access.Admin{{ID: 30}}) {
 		t.Fatalf("failed bootstrap persisted its marker: ids=%v err=%v", ids, err)
 	}
-	assertAccessPermissions(t, service, 30, access.AllPermissions())
+	assertAccessPermissions(t, service, 30, access.LegacyBootstrapPermissions())
 }
 
 func TestAccessPermissionWritesRaceSafelyWithRoleRemoval(t *testing.T) {
-	repo, _ := newChatTestRepository(t, 12)
+	repo, _ := newChatTestRepository(t, 14)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	service := access.NewService(repo, 10)
@@ -227,7 +237,11 @@ func TestAccessLabelMigrationPreservesRolesPermissionsAndBootstrap(t *testing.T)
 	repo, migration := newChatTestRepository(t, 11)
 	ctx := t.Context()
 	service := access.NewService(repo, 10)
-	if err := service.Initialize(ctx, []int64{20}); err != nil {
+	if _, err := repo.pool.Exec(ctx, `INSERT INTO global_admins(user_id) VALUES(20);
+ INSERT INTO access_bootstrap(singleton) VALUES(true);
+ INSERT INTO admin_permissions(user_id,permission) SELECT 20,unnest(ARRAY[
+ 'view_chat_id','create_one_shot','manage_queue_messages','edit_schedule',
+ 'manage_chats','change_week','mark_others','remove_participants']);`); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.SetPermission(ctx, 10, 20, access.EditSchedule, false); err != nil {
@@ -239,7 +253,9 @@ func TestAccessLabelMigrationPreservesRolesPermissionsAndBootstrap(t *testing.T)
 	if admin, err := service.Admin(ctx, 20); err != nil || admin != (access.Admin{ID: 20}) {
 		t.Fatalf("existing admin default label=%+v err=%v", admin, err)
 	}
-	retained := slices.DeleteFunc(access.AllPermissions(), func(permission access.Permission) bool { return permission == access.EditSchedule })
+	retained := slices.DeleteFunc(access.AllPermissions(), func(permission access.Permission) bool {
+		return permission == access.EditSchedule || permission == access.CancelQueueOpening
+	})
 	assertAccessPermissions(t, service, 20, retained)
 	if err := service.SetAdminLabel(ctx, 10, 20, "Before rollback"); err != nil {
 		t.Fatal(err)
@@ -265,7 +281,7 @@ func TestAccessLabelMigrationPreservesRolesPermissionsAndBootstrap(t *testing.T)
 }
 
 func TestAccessLabelsPersistWithoutChangingPermissionsOrRestoringDeletedAdmins(t *testing.T) {
-	repo, _ := newChatTestRepository(t, 12)
+	repo, _ := newChatTestRepository(t, 14)
 	ctx := t.Context()
 	service := access.NewService(repo, 10)
 	if err := service.Initialize(ctx, nil); err != nil {

@@ -338,11 +338,11 @@ type chatTestScheduler struct {
 func (*chatTestScheduler) ScheduleNext(db.Schedule) {}
 func (*chatTestScheduler) RemoveSchedule(int)       {}
 func (*chatTestScheduler) Reconfigure() error       { return nil }
-func (scheduler *chatTestScheduler) RunInstant(_ context.Context, chat int64, thread int, title string) error {
+func (scheduler *chatTestScheduler) RunInstant(_ context.Context, chat int64, thread int, title string) (db.Schedule, error) {
 	scheduler.mu.Lock()
 	defer scheduler.mu.Unlock()
 	scheduler.calls = append(scheduler.calls, instantCall{chat, thread, title})
-	return nil
+	return db.Schedule{}, nil
 }
 func (scheduler *chatTestScheduler) instantCalls() []instantCall {
 	scheduler.mu.Lock()

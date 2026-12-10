@@ -353,7 +353,7 @@ func TestServiceDeleteSerializesConcurrentPrepareAndRefresh(t *testing.T) {
 	}
 	var sends int
 	for _, event := range fixture.messenger.history() {
-		if event.Kind == "send" {
+		if event.Kind == "send" || event.Kind == "opening-send" {
 			sends++
 		}
 	}
@@ -405,7 +405,7 @@ func TestServiceRecoversDeletedMessageWithoutLosingEntriesOrCompletion(t *testin
 	}
 	var sends int
 	for _, event := range fixture.messenger.history() {
-		if event.Kind == "send" {
+		if event.Kind == "send" || event.Kind == "opening-send" {
 			sends++
 		}
 	}
@@ -724,7 +724,7 @@ func (messenger *httpMessenger) handle(writer http.ResponseWriter, request *http
 		}
 	}
 	messenger.mu.Lock()
-	if event.Kind == "send" {
+	if event.Kind == "send" || event.Kind == "opening-send" {
 		messenger.nextMessageID++
 		event.MessageID = messenger.nextMessageID
 	}
@@ -751,6 +751,15 @@ func (messenger *httpMessenger) RetireQueue(ctx context.Context, chatID int64, m
 
 func (messenger *httpMessenger) NotifyQueue(ctx context.Context, schedule db.Schedule, text string) error {
 	_, err := messenger.call(ctx, delivery{Kind: "notify", Snapshot: queue.Snapshot{Schedule: schedule}, Text: text})
+	return err
+}
+
+func (messenger *httpMessenger) SendOpeningNotice(ctx context.Context, schedule db.Schedule, target queue.OpeningTarget, text string) (int, error) {
+	return messenger.call(ctx, delivery{Kind: "opening-send", Snapshot: queue.Snapshot{Schedule: schedule}, ChatID: target.ChatID, Text: text})
+}
+
+func (messenger *httpMessenger) EditOpeningNotice(ctx context.Context, notice db.OpeningNotice, status queue.OpeningNoticeStatus) error {
+	_, err := messenger.call(ctx, delivery{Kind: fmt.Sprintf("opening-edit-%d", status), Snapshot: queue.Snapshot{Schedule: db.Schedule{ID: notice.ScheduleID}}, ChatID: notice.ChatID, MessageID: notice.MessageID})
 	return err
 }
 

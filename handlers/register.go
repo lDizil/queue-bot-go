@@ -59,7 +59,7 @@ func updateKey(update *models.Update) string {
 	if query := update.CallbackQuery; query != nil {
 		prefix, _, _ := strings.Cut(query.Data, ":")
 		switch prefix {
-		case "Join", "JoinBusySlot", "JoinFirstFreeslot", "LeaveFromQueue", "CompleteSelf", "CompleteSlot", "SendQueueAgain", "SwapConfirm", "SwapReject", "ActualQueue", "CloseQueue":
+		case "Join", "JoinBusySlot", "JoinFirstFreeslot", "LeaveFromQueue", "CompleteSelf", "CompleteSlot", "SendQueueAgain", "SwapConfirm", "SwapReject", "ActualQueue", "CloseQueue", "CancelOpening":
 			if message := query.Message.Message; message != nil {
 				return fmt.Sprintf("topic:%d:%d", message.Chat.ID, message.MessageThreadID)
 			}
@@ -114,6 +114,7 @@ func (h *BotHandler) RegisterHandlers(b *bot.Bot, username string) {
 	registerCallback("CompleteSelf:", h.CompleteQueue)
 	registerCallback("CompleteSlot:", h.CompleteQueue)
 	registerCallback("SendQueueAgain:", h.requirePermission(access.ManageQueueMessages, false, h.SendQueueAgain))
+	registerCallback("CancelOpening", h.requirePermission(access.CancelQueueOpening, true, h.CancelOpening))
 	registerCallback("SwapConfirm:", h.SwapConfirm)
 	registerCallback("SwapReject:", h.SwapReject)
 	registerCallback("ActualQueue", h.ActualQueueInfo)

@@ -80,7 +80,7 @@ type prepareBarrierController struct {
 	release chan struct{}
 }
 
-func (c *prepareBarrierController) Prepare(ctx context.Context, id int, opensAt, closesAt time.Time) error {
+func (c *prepareBarrierController) PrepareScheduled(ctx context.Context, id int, opensAt, closesAt time.Time) error {
 	close(c.started)
 	<-ctx.Done()
 	close(c.stopped)
@@ -265,7 +265,8 @@ func TestReconfigureCannotRemoveConcurrentlyCreatedOneShotWorker(t *testing.T) {
 	started := make(chan struct{})
 	go func() {
 		close(started)
-		created <- s.RunInstant(ctx, -100, 7, "One shot")
+		_, err := s.RunInstant(ctx, -100, 7, "One shot")
+		created <- err
 	}()
 	awaitSchedulerEvent(t, started)
 	select {
@@ -324,7 +325,7 @@ type latePrepareController struct {
 	started chan struct{}
 }
 
-func (controller *latePrepareController) Prepare(_ context.Context, id int, opensAt, closesAt time.Time) error {
+func (controller *latePrepareController) PrepareScheduled(_ context.Context, id int, opensAt, closesAt time.Time) error {
 	controller.store.mu.Lock()
 	controller.store.pending = true
 	controller.store.mu.Unlock()
@@ -450,7 +451,7 @@ func TestFailedPrepareRechecksTerminalStateBeforeSleepingPastItsClosingTime(t *t
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := NewScheduler(ctx, store, controller, manager)
-	s.clock = &retryPastClosingClock{now: moscowDate(7, 10, 0), afterRetry: moscowDate(7, 10, 2)}
+	s.clock = &retryPastClosingClock{now: moscowDate(7, 9, 59), afterRetry: moscowDate(7, 10, 2)}
 	var release sync.Once
 	t.Cleanup(func() { release.Do(func() { close(store.release) }); cancel(); s.RemoveSchedule(1) })
 	s.ScheduleNext(row)

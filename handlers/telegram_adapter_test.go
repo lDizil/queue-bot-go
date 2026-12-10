@@ -184,6 +184,94 @@ func TestTelegramRegistrationIgnoresSimilarAndOtherBotCommandsDuringEditing(t *t
 	}
 }
 
+func TestTelegramQueueRecoveryReportsAbsentRunAfterClose(t *testing.T) {
+	handler, telegram, api := newModerationAdapter(t)
+	ref := openModerationQueue(t, handler, -100, "Завершённая очередь")
+	if err := handler.queues.Close(t.Context(), ref.ScheduleID); err != nil {
+		t.Fatal(err)
+	}
+	before := len(api.history())
+
+	processTelegramUpdates(t, handler, telegram, chatEditorMessage(handler.developerID, ref.ChatID, 7, "/queue"))
+
+	requests := api.history()[before:]
+	if len(requests) != 1 || requests[0].method != "sendMessage" || requests[0].values["text"] != "В этой теме сейчас нет активной очереди" {
+		t.Fatalf("normal queue completion was reported as a retryable failure: %+v", requests)
+	}
+}
+
+func TestTelegramSwapUsesSavedParticipantNamesInRequestAndResult(t *testing.T) {
+	for _, names := range []struct {
+		name                        string
+		requester, target           queue.Actor
+		requesterLabel, targetLabel string
+	}{
+		{"usernames", queue.Actor{ID: 101, Username: "alice", DisplayName: "Алиса"}, queue.Actor{ID: 202, Username: "bob", DisplayName: "Борис"}, "@alice", "@bob"},
+		{"display names", queue.Actor{ID: 101, DisplayName: "Алиса <>&"}, queue.Actor{ID: 202, DisplayName: "Борис"}, "Алиса <>&", "Борис"},
+		{"no names", queue.Actor{ID: 101}, queue.Actor{ID: 202}, "пользователь", "пользователь"},
+	} {
+		for _, outcome := range []string{"confirm", "reject"} {
+			t.Run(names.name+"/"+outcome, func(t *testing.T) {
+				handler, telegram, api := newModerationAdapter(t)
+				ref := openModerationQueue(t, handler, -100, "Обмен местами")
+				if _, err := handler.queues.Join(t.Context(), ref, names.requester, 1); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := handler.queues.Join(t.Context(), ref, names.target, 2); err != nil {
+					t.Fatal(err)
+				}
+				processTelegramUpdates(t, handler, telegram, chatEditorMessage(names.requester.ID, ref.ChatID, 7, "/swap 2"))
+				var request telegramAdapterRequest
+				for _, call := range api.history() {
+					if call.method == "sendMessage" && strings.HasPrefix(call.values["text"], "Запрос на обмен местами") {
+						request = call
+					}
+				}
+				for _, label := range []string{names.requesterLabel + " (место 1)", names.targetLabel + " (место 2)", names.targetLabel + ", подтвердите обмен."} {
+					if !strings.Contains(request.values["text"], label) {
+						t.Fatalf("swap request lost participant %q: %+v", label, request)
+					}
+				}
+				var markup models.InlineKeyboardMarkup
+				if err := json.Unmarshal([]byte(request.values["reply_markup"]), &markup); err != nil {
+					t.Fatal(err)
+				}
+				if len(markup.InlineKeyboard) != 1 || len(markup.InlineKeyboard[0]) != 2 {
+					t.Fatalf("swap request has no confirmation choices: %+v", markup)
+				}
+				api.mu.Lock()
+				messageID := api.nextMessageID
+				api.mu.Unlock()
+				choice := 0
+				if outcome == "reject" {
+					choice = 1
+				}
+				callback := adapterCallback(names.target.ID, markup.InlineKeyboard[0][choice].CallbackData)
+				callback.CallbackQuery.Message.Message.ID = messageID
+				processTelegramUpdates(t, handler, telegram, callback)
+				var result telegramAdapterRequest
+				for _, call := range api.history() {
+					if call.method == "editMessageText" && call.values["message_id"] == strconv.Itoa(messageID) {
+						result = call
+					}
+				}
+				wanted := []string{names.requesterLabel + " теперь на месте 2", names.targetLabel + " теперь на месте 1"}
+				if outcome == "reject" {
+					wanted = []string{names.targetLabel + " отказался от обмена местами"}
+				}
+				for _, label := range wanted {
+					if !strings.Contains(result.values["text"], label) {
+						t.Fatalf("swap result lost saved participant %q: %+v", label, result)
+					}
+				}
+				if request.values["parse_mode"] != "" || result.values["parse_mode"] != "" {
+					t.Fatal("participant names unexpectedly enabled message formatting")
+				}
+			})
+		}
+	}
+}
+
 func newTelegramAdapter(t *testing.T) (*BotHandler, *bot.Bot, *telegramAdapterAPI, *configTestStore) {
 	t.Helper()
 	var (
@@ -253,7 +341,7 @@ func (api *telegramAdapterAPI) serveHTTP(writer http.ResponseWriter, request *ht
 	if method == api.failureMethod {
 		status = api.failureStatus
 		body = map[string]any{"ok": false, "error_code": status, "description": api.failureText}
-	} else if method == "sendMessage" || method == "editMessageText" {
+	} else if method == "sendMessage" || method == "editMessageText" || method == "editMessageReplyMarkup" {
 		messageID, _ := strconv.Atoi(values["message_id"])
 		if method == "sendMessage" {
 			api.nextMessageID++

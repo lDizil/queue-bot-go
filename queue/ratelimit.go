@@ -45,10 +45,11 @@ func (s *Service) callHTTP(ctx context.Context, chatID int64, call func() error)
 	}
 	err := call()
 	var rateLimit RetryAfterError
-	if errors.As(err, &rateLimit) {
-		after := rateLimit.RetryAfter()
-		if after <= 0 {
-			after = 2 * time.Second
+	var rejected *OpeningSendRejectedError
+	if errors.As(err, &rateLimit) || errors.As(err, &rejected) {
+		after := 2 * time.Second
+		if rateLimit != nil && rateLimit.RetryAfter() > 0 {
+			after = rateLimit.RetryAfter()
 		}
 		until := s.now().Add(after)
 		s.mu.Lock()
